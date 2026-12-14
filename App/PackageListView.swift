@@ -257,9 +257,9 @@ struct PackageListView: View {
                     VStack(spacing: 8) {
                         Image(systemName: "shippingbox")
                             .font(.largeTitle).foregroundStyle(.secondary)
-                        Text(store.needsLogin ? "尚未登录" : (search.isEmpty && parcelFilter.isEmpty ? "暂无包裹" : "没有匹配结果"))
+                        Text(!store.accountStatusLoaded ? "正在检查账号" : (store.needsLogin ? "尚未登录" : (search.isEmpty && parcelFilter.isEmpty ? "暂无包裹" : "没有匹配结果")))
                             .font(.headline)
-                        Text(store.errorMessage ?? (parcelFilter.isEmpty ? "下拉刷新试试" : "调整筛选条件或清除筛选"))
+                        Text(store.needsLogin ? "在账号管理中连接平台" : (parcelFilter.isEmpty ? "下拉刷新试试" : "调整筛选条件或清除筛选"))
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
                     .padding()
@@ -290,6 +290,7 @@ struct PackageListView: View {
         case .cainiao: channel = .cainiao
         case .zto: channel = .zto
         case .yto: channel = .yto
+        case .unknown: return "暂无匹配包裹"
         }
         guard let state = store.accountStates[channel] else { return "正在检查账号" }
         switch state {
@@ -306,9 +307,14 @@ struct PackageListView: View {
         let items = accountParcels(account)
         let received = items.filter { $0.isSentParcel != true }
         let sent = items.filter { $0.isSentParcel == true }
-        if items.isEmpty && !store.isLoading {
+        let message = accountEmptyTitle(account)
+        if !store.isLoading && (items.isEmpty || message != "暂无匹配包裹") {
             Section {
-                Text(accountEmptyTitle(account))
+                Text(message)
+                if !items.isEmpty {
+                    Text("下方为上次同步缓存，可能不是最新状态。")
+                        .font(.caption)
+                }
                     .foregroundStyle(.secondary)
                 Button {
                     showLogin = true

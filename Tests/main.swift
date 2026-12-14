@@ -266,4 +266,8 @@ precondition(AccountSyncState.resolve(identity: "same", checkedIdentity: "same",
 precondition(AccountSyncState.resolve(identity: "same", checkedIdentity: "same", result: .failed) == .failed)
 precondition(!AccountSyncState.notLoggedIn.hasCredentials)
 precondition(AccountSyncState.expired.hasCredentials)
+precondition(!AccountSyncState.expired.canSync)
+precondition(!AccountSyncState.notLoggedIn.canSync)
+precondition(AccountSyncState.saved.canSync)
+precondition(AccountSyncState.failed.canSync)
 print("Account status regression checks passed")

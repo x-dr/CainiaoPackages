@@ -48,7 +48,7 @@ struct AccountsView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("连接你的快递账号")
                             .font(.title2.weight(.bold))
-                        Text("仅同步已保存凭据的平台。各账号独立管理。")
+                        Text("各平台独立管理，仅同步可用的账号。")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -72,13 +72,13 @@ struct AccountsView: View {
                                 .font(.headline)
                             Spacer()
                             if store.isLoading { ProgressView() }
-                            else if store.hasAccount {
+                            else if store.accountStates.values.contains(where: { $0.canSync }) {
                                 Button("同步") { Task { await store.refresh() } }
                                     .font(.subheadline.weight(.semibold))
                                     .frame(minHeight: 44)
                             }
                         }
-                        Text("按运单号合并去重。未登录的平台不会发起列表同步请求。")
+                        Text("按运单号合并去重。未登录或已确认过期的平台不会发起列表同步请求。")
                             .font(.footnote).foregroundStyle(.secondary)
                         if let last = store.lastUpdated {
                             Text("最近更新：" + last.formatted(date: .abbreviated, time: .shortened))

@@ -10,6 +10,7 @@ enum AccountSyncState: Equatable {
     case failed
 
     var hasCredentials: Bool { self != .notLoggedIn }
+    var canSync: Bool { hasCredentials && self != .expired }
     var title: String {
         switch self {
         case .notLoggedIn: return "未登录"

@@ -64,6 +64,7 @@ final class PackageStore: ObservableObject {
             do { try await Task.sleep(nanoseconds: 150_000_000) }
             catch { return }
         }
+        Self.accountChecks.removeValue(forKey: channel)
         await refresh()
     }
 
@@ -109,7 +110,6 @@ final class PackageStore: ObservableObject {
     struct FetchResult {
         var packages: [ParcelItem]
         var errors: [String]
-        var cainiaoNeedsLogin: Bool
     }
 
     private enum Outcome {
@@ -159,9 +159,15 @@ final class PackageStore: ObservableObject {
         try Task.checkCancellation()
         guard !keys.isEmpty else { throw MtopError.noLogin }
         let previous = loadChannels()
-        async let cainiao = fetch(.cainiao, enabled: keys[.cainiao] != nil)
-        async let zto = fetch(.zto, enabled: keys[.zto] != nil)
-        async let yto = fetch(.yto, enabled: keys[.yto] != nil)
+        let eligible = Set(keys.keys.filter { channel in
+            let check = accountChecks[channel]
+            return AccountSyncState.resolve(identity: keys[channel],
+                checkedIdentity: check?.identity, result: check?.state).canSync
+        })
+        guard !eligible.isEmpty else { throw MtopError.sessionExpired }
+        async let cainiao = fetch(.cainiao, enabled: eligible.contains(.cainiao))
+        async let zto = fetch(.zto, enabled: eligible.contains(.zto))
+        async let yto = fetch(.yto, enabled: eligible.contains(.yto))
         let outcomes: [(Channel, Outcome)] = try await [(.cainiao, cainiao), (.zto, zto), (.yto, yto)]
         try Task.checkCancellation()
         let current = await identities()
@@ -169,7 +175,6 @@ final class PackageStore: ObservableObject {
         guard current == keys else { throw MtopError.api("账号已变更，请重新同步") }
         var channels: [Channel: ChannelCache] = [:]
         var errors: [String] = []
-        var needsLogin = keys[.cainiao] == nil
         var succeeded = 0
         for (channel, outcome) in outcomes {
             guard let key = keys[channel] else { continue }
@@ -181,9 +186,9 @@ final class PackageStore: ObservableObject {
             case .failed(let message, let login):
                 accountChecks[channel] = (key, login ? .expired : .failed)
                 errors.append(message)
-                if channel == .cainiao && login { needsLogin = true }
                 if let old = previous[channel], old.identity == key { channels[channel] = old }
-            case .skipped: break
+            case .skipped:
+                if let old = previous[channel], old.identity == key { channels[channel] = old }
             }
         }
         guard succeeded > 0 else { throw MtopError.api(errors.joined(separator: "\n")) }
@@ -202,7 +207,7 @@ final class PackageStore: ObservableObject {
         }
         try Task.checkCancellation()
         try saveChannels(channels)
-        return FetchResult(packages: received + sent, errors: errors, cainiaoNeedsLogin: needsLogin)
+        return FetchResult(packages: received + sent, errors: errors)
     }
 
     /// 后台检查：拉最新列表，和缓存对比，新到站发通知。
@@ -252,7 +257,7 @@ final class PackageStore: ObservableObject {
 
     func refresh() async {
         await reloadAccountStates()
-        guard hasAccount else {
+        guard accountStates.values.contains(where: { $0.canSync }) else {
             errorMessage = nil
             return
         }
