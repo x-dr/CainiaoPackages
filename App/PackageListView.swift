@@ -311,11 +311,12 @@ struct PackageListView: View {
         if !store.isLoading && (items.isEmpty || message != "暂无匹配包裹") {
             Section {
                 Text(message)
+                    .foregroundStyle(.secondary)
                 if !items.isEmpty {
                     Text("下方为上次同步缓存，可能不是最新状态。")
                         .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                    .foregroundStyle(.secondary)
                 Button {
                     showLogin = true
                 } label: {
