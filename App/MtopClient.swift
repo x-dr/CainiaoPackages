@@ -16,10 +16,20 @@ actor MtopClient {
 
     // MARK: - Cookie（与登录 WebView 共用 WKWebsiteDataStore）
 
+    func accountIdentity() async -> String? {
+        let cookies = await taobaoCookies()
+        guard let value = cookies.first(where: { $0.name == "unb" && !$0.value.isEmpty })?.value else { return nil }
+        return SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
     private func taobaoCookies() async -> [HTTPCookie] {
         let store = WKWebsiteDataStore.default().httpCookieStore
         let all = await store.allCookies()
-        return all.filter { $0.domain.contains("taobao.com") }
+        return all.filter { cookie in
+            let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return (domain == "taobao.com" || domain.hasSuffix(".taobao.com")) &&
+                (cookie.expiresDate.map { $0 > Date() } ?? true)
+        }
     }
 
     private func absorb(_ response: HTTPURLResponse, url: URL) async {
@@ -38,7 +48,8 @@ actor MtopClient {
             throw MtopError.badResponse
         }
         var lastRet = ""
-        for _ in 0..<3 {
+        var retriedTransport = false
+        for _ in 0..<4 {
             try Task.checkCancellation()
             let cookies = await taobaoCookies()
             try Task.checkCancellation()
@@ -66,9 +77,28 @@ actor MtopClient {
             req.setValue("https://h5.m.taobao.com/", forHTTPHeaderField: "Referer")
             req.setValue(cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; "),
                          forHTTPHeaderField: "Cookie")
-            let (body, resp) = try await session.data(for: req)
+            let body: Data
+            let resp: URLResponse
+            do {
+                (body, resp) = try await session.data(for: req)
+            } catch {
+                try RequestCancellation.rethrowIfCancelled(error)
+                guard !retriedTransport, api == "mtop.cainiao.lpc.packageservice.queryPdsPackageDataList", ReadRequestPolicy.retryableError(error) else { throw error }
+                retriedTransport = true
+                try await ReadRequestPolicy.retryDelay()
+                continue
+            }
             try Task.checkCancellation()
             guard let http = resp as? HTTPURLResponse else { throw MtopError.badResponse }
+            if !retriedTransport, api == "mtop.cainiao.lpc.packageservice.queryPdsPackageDataList", ReadRequestPolicy.retryableHTTP(http.statusCode) {
+                retriedTransport = true
+                try await ReadRequestPolicy.retryDelay()
+                continue
+            }
+            // Do not write a response cookie into a different account session.
+            let current = await taobaoCookies()
+            try Task.checkCancellation()
+            guard current.first(where: { $0.name == "unb" })?.value == cookies.first(where: { $0.name == "unb" })?.value else { throw MtopError.sessionExpired }
             await absorb(http, url: comps.url!)  // token 轮换写回 WebKit 存储
             try Task.checkCancellation()
             guard (200..<300).contains(http.statusCode) else {
@@ -81,7 +111,8 @@ actor MtopClient {
             lastRet = ret
             if ret.hasPrefix("SUCCESS") { return json }
             if ret.contains("SESSION_EXPIRED") { throw MtopError.sessionExpired }
-            if ret.contains("TOKEN") { continue }  // 新 token 已下发，重签重试
+            let code = ret.components(separatedBy: "::").first ?? ret
+            if ["FAIL_SYS_TOKEN_EXPIRED", "FAIL_SYS_TOKEN_EMPTY", "FAIL_SYS_TOKEN_ILLEGAL", "TOKEN_EXPIRED", "TOKEN_EMPTY", "TOKEN_ILLEGAL"].contains(code) { continue }
             throw MtopError.api(ret)
         }
         throw MtopError.api(lastRet)
@@ -89,7 +120,7 @@ actor MtopClient {
 
     // MARK: - 包裹列表
 
-    func packages(pageSize: Int = 50, maxPages: Int = 10) async throws -> [ParcelItem] {
+    func packages(pageSize: Int = 50, maxPages: Int = 20) async throws -> [ParcelItem] {
         guard pageSize > 0, maxPages > 0 else { throw MtopError.badResponse }
         var out: [ParcelItem] = []
         var seen = Set<String>()
@@ -110,15 +141,18 @@ actor MtopClient {
             }) {
                 throw MtopError.badResponse
             }
+            let before = seen.count
             for pkg in entries {
                 guard let parcel = ParcelParser.parse(pkg),
                       seen.insert(parcel.mailNo.uppercased()).inserted else { continue }
                 out.append(parcel)
             }
             // 服务端 totalPage 恒为 1 不可信，翻到空页为止
-            if entries.isEmpty { break }
+            if entries.isEmpty { return out }
+            // Repeated pages are not proof that the historical list is complete.
+            guard seen.count > before else { throw MtopError.api("菜鸟分页重复，已保留原缓存") }
         }
-        return out
+        throw MtopError.api("菜鸟达到分页上限，已保留原缓存")
     }
 
     // MARK: - 身份码

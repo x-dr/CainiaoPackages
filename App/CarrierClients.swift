@@ -75,6 +75,29 @@ private func ytoCookieSession() -> URLSession {
     return URLSession(configuration: cfg)
 }
 
+private func readTransport(_ request: URLRequest, session: URLSession, retry: Bool) async throws -> (Data, URLResponse) {
+    var retried = false
+    while true {
+        try Task.checkCancellation()
+        do {
+            let result = try await session.data(for: request)
+            try Task.checkCancellation()
+            if retry && !retried, let response = result.1 as? HTTPURLResponse,
+               ReadRequestPolicy.retryableHTTP(response.statusCode) {
+                retried = true
+                try await ReadRequestPolicy.retryDelay()
+                continue
+            }
+            return result
+        } catch {
+            try RequestCancellation.rethrowIfCancelled(error)
+            guard retry, !retried, ReadRequestPolicy.retryableError(error) else { throw error }
+            retried = true
+            try await ReadRequestPolicy.retryDelay()
+        }
+    }
+}
+
 private let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
 
@@ -119,7 +142,7 @@ actor ZTOClient {
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         try Task.checkCancellation()
-        let (data, resp) = try await session.data(for: req)
+        let (data, resp) = try await readTransport(req, session: session, retry: ["/Order_GetReceiveList", "/Order_GetList", "/ec/order/queryRecieveOrderListByDc", "/ec/order/orderList"].contains(path))
         try Task.checkCancellation()
         guard let http = resp as? HTTPURLResponse else { throw CarrierError.badResponse("中通") }
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
@@ -190,26 +213,19 @@ actor ZTOClient {
                     body["pageIndex"] = page
                     body["pageSize"] = 50
                     let json = try await post(path, body: body)
-                    let result = CarrierJSON.dict(json["result"])
-                    guard result["items"] is [[String: Any]] || result["items"] is String
-                            || json["items"] is [[String: Any]] || json["items"] is String
-                            || result["list"] is [[String: Any]] || result["records"] is [[String: Any]]
-                            || result["rows"] is [[String: Any]] || result["data"] is [[String: Any]]
-                            || json["data"] is [String: Any] else {
+                    guard let response = CarrierJSON.page(from: json) else {
                         throw CarrierError.badResponse("中通列表")
                     }
-                    let items = CarrierJSON.items(from: json)
+                    let items = response.items
                     windowRawCount += items.count
                     for item in items {
-                        guard let parcel = Self.parse(item, sent: sent),
-                              seen.insert(parcel.mailNo.uppercased()).inserted
-                        else { continue }
-                        all.append(parcel)
+                        guard let parcel = Self.parse(item, sent: sent) else {
+                            throw CarrierError.badResponse("中通包裹")
+                        }
+                        if seen.insert(parcel.mailNo.uppercased()).inserted { all.append(parcel) }
                     }
-                    let total = CarrierJSON.total(from: json)
-                    let totalPage = Int(CarrierJSON.str(result, "totalPage")) ?? 0
-                    let hasMore = totalPage > 0 ? page < totalPage
-                        : (total > 0 ? windowRawCount < total : items.count >= 50)
+                    let hasMore = ReadPagination.hasMore(page: page, rawCount: items.count, pageSize: 50,
+                        accumulated: windowRawCount, totalPages: response.totalPages, totalCount: response.totalCount)
                     if !hasMore { break }
                     if items.isEmpty || page == 20 {
                         throw CarrierError.api("中通列表分页不完整，请稍后重试")
@@ -323,7 +339,7 @@ actor YTOClient {
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
         try Task.checkCancellation()
-        let (data, resp) = try await session.data(for: req)
+        let (data, resp) = try await readTransport(req, session: session, retry: ["/Order_GetReceiveList", "/Order_GetList", "/ec/order/queryRecieveOrderListByDc", "/ec/order/orderList"].contains(path))
         try Task.checkCancellation()
         guard let http = resp as? HTTPURLResponse else { throw CarrierError.badResponse("圆通") }
         // 响应头续存新 token
@@ -408,28 +424,36 @@ actor YTOClient {
     }
 
     func parcels() async throws -> (receive: [ParcelItem], sent: [ParcelItem]) {
-        var receive: [ParcelItem] = []
-        for page in 1...20 {
-            let (json, _) = try await request(
-                "/ec/order/queryRecieveOrderListByDc",
-                body: ["pageNo": page, "limit": 50, "receiverPhone": Self.phone])
-            let dict = json as? [String: Any] ?? [:]
-            let items = CarrierJSON.items(from: dict)
-            receive += items.compactMap { Self.parse($0, sent: false) }
-            let total = CarrierJSON.total(from: dict)
-            if items.isEmpty || (total > 0 && receive.count >= total) { break }
+        let phone = Self.phone
+        func fetch(_ path: String, sent: Bool) async throws -> [ParcelItem] {
+            var output: [ParcelItem] = []
+            var seen = Set<String>()
+            var rawCount = 0
+            for page in 1...20 {
+                try Task.checkCancellation()
+                var body: [String: Any] = ["pageNo": page, "limit": 50]
+                if sent { body["flag"] = 0 } else { body["receiverPhone"] = phone }
+                let (json, _) = try await request(path, body: body)
+                guard let dict = json as? [String: Any], let response = CarrierJSON.page(from: dict) else {
+                    throw CarrierError.badResponse("圆通列表")
+                }
+                rawCount += response.items.count
+                let before = seen.count
+                for item in response.items {
+                    guard let parcel = Self.parse(item, sent: sent) else { throw CarrierError.badResponse("圆通包裹") }
+                    if seen.insert(parcel.mailNo.uppercased()).inserted { output.append(parcel) }
+                }
+                let more = ReadPagination.hasMore(page: page, rawCount: response.items.count, pageSize: 50,
+                    accumulated: rawCount, totalPages: response.totalPages, totalCount: response.totalCount)
+                if !more { return output }
+                if response.items.isEmpty || seen.count == before || page == 20 {
+                    throw CarrierError.api("圆通分页不完整，已保留原缓存")
+                }
+            }
+            throw CarrierError.api("圆通分页不完整")
         }
-        var sent: [ParcelItem] = []
-        for page in 1...20 {
-            let (json, _) = try await request(
-                "/ec/order/orderList",
-                body: ["pageNo": page, "limit": 50, "flag": 0])
-            let dict = json as? [String: Any] ?? [:]
-            let items = CarrierJSON.items(from: dict)
-            sent += items.compactMap { Self.parse($0, sent: true) }
-            let total = CarrierJSON.total(from: dict)
-            if items.isEmpty || (total > 0 && sent.count >= total) { break }
-        }
+        let receive = try await fetch("/ec/order/queryRecieveOrderListByDc", sent: false)
+        let sent = try await fetch("/ec/order/orderList", sent: true)
         return (receive, sent)
     }
 

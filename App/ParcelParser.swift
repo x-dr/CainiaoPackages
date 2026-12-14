@@ -215,6 +215,29 @@ enum CarrierJSON {
         return []
     }
 
+    /// An explicitly empty array is valid; a missing or malformed array is not.
+    static func page(from json: [String: Any]) -> (items: [[String: Any]], totalPages: Int?, totalCount: Int?)? {
+        let containers = [dict(json["result"]), dict(dict(json["data"])["data"]), dict(json["data"]), json]
+        func number(_ container: [String: Any], _ keys: [String]) -> Int? {
+            for key in keys {
+                if let n = Int(str(container, key)), n >= 0 { return n }
+            }
+            return nil
+        }
+        for container in containers {
+            for key in ["items", "list", "records", "rows", "data", "result"] {
+                let raw = container[key]
+                var decoded = raw
+                if let text = raw as? String { decoded = try? JSONSerialization.jsonObject(with: Data(text.utf8)) }
+                if let items = decoded as? [[String: Any]] {
+                    return (items, number(container, ["totalPage", "totalPages", "pages"]) ?? number(json, ["totalPage", "totalPages", "pages"]),
+                            number(container, ["totalCount", "total", "count"]) ?? number(json, ["totalCount", "total", "count"]))
+                }
+            }
+        }
+        return nil
+    }
+
     static func total(from json: [String: Any]) -> Int {
         for container in [json, dict(json["result"]), dict(json["data"])] {
             for key in ["totalCount", "total", "count"] {

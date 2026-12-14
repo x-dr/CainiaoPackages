@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import UserNotifications
 import WidgetKit
 
@@ -33,71 +34,141 @@ final class PackageStore: ObservableObject {
         WidgetCenter.shared.reloadAllTimelines()
     }
 
+    private enum Channel: String, CaseIterable, Codable {
+        case cainiao, zto, yto
+        var title: String {
+            switch self { case .cainiao: return "菜鸟"; case .zto: return "中通"; case .yto: return "圆通" }
+        }
+    }
+
+    private struct ChannelCache: Codable {
+        let identity: String
+        let packages: [ParcelItem]
+    }
+
+    private static var channelCacheURL: URL {
+        cacheURL.deletingLastPathComponent().appendingPathComponent("packages-channels-v1.json")
+    }
+
+    private static func loadChannels() -> [Channel: ChannelCache] {
+        guard let data = try? Data(contentsOf: channelCacheURL),
+              let cache = try? JSONDecoder().decode([Channel: ChannelCache].self, from: data) else { return [:] }
+        return cache
+    }
+
+    private static func saveChannels(_ channels: [Channel: ChannelCache]) throws {
+        try JSONEncoder().encode(channels).write(to: channelCacheURL,
+            options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    private static func digest(_ value: String) -> String {
+        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func identities() async -> [Channel: String] {
+        var keys: [Channel: String] = [:]
+        keys[.cainiao] = await MtopClient.shared.accountIdentity()
+        if ZTOClient.isLoggedIn {
+            // 中通 token 不在普通同步中轮换；绑定 token 可避免账号切换串缓存。
+            keys[.zto] = digest(ZTOClient.token)
+        }
+        if YTOClient.isLoggedIn {
+            // 圆通普通请求可能续签 token，使用登录时保存的手机号作为账号标识。
+            let phone = YTOClient.phone
+            keys[.yto] = digest(phone.isEmpty ? YTOClient.token : phone)
+        }
+        return keys
+    }
+
     struct FetchResult {
         var packages: [ParcelItem]
         var errors: [String]
         var cainiaoNeedsLogin: Bool
     }
 
-    /// 菜鸟 + 中通 + 圆通合并拉取。单家失败不拖垮其他家，错误汇总展示；
-    /// 三家全失败（且至少一家尝试过）才抛错，避免覆盖有效缓存。
-    static func fetchMerged() async throws -> FetchResult {
-        try Task.checkCancellation()
-        var errors: [String] = []
-        var needsLogin = false
-        var succeeded = 0
+    private enum Outcome {
+        case success([ParcelItem])
+        case failed(String, needsLogin: Bool)
+        case skipped
+    }
 
-        var cainiao: [ParcelItem] = []
+    private static func fetch(_ channel: Channel, enabled: Bool) async throws -> Outcome {
+        guard enabled else { return .skipped }
         do {
-            cainiao = try await MtopClient.shared.packages()
-            succeeded += 1
-        } catch let e as MtopError {
-            try RequestCancellation.rethrowIfCancelled(e)
-            if case .noLogin = e { needsLogin = true }
-            if case .sessionExpired = e { needsLogin = true }
-            errors.append("菜鸟：" + (e.errorDescription ?? "失败"))
+            try Task.checkCancellation()
+            let items: [ParcelItem]
+            switch channel {
+            case .cainiao: items = try await MtopClient.shared.packages()
+            case .zto:
+                let result = try await ZTOClient.shared.parcels()
+                items = result.receive + result.sent
+            case .yto:
+                let result = try await YTOClient.shared.parcels()
+                items = result.receive + result.sent
+            }
+            try Task.checkCancellation()
+            return .success(items)
         } catch {
             try RequestCancellation.rethrowIfCancelled(error)
-            errors.append("菜鸟：" + error.localizedDescription)
+            var needsLogin = false
+            if let e = error as? MtopError {
+                if case .noLogin = e { needsLogin = true }
+                if case .sessionExpired = e { needsLogin = true }
+            }
+            return .failed(channel.title + "：" + error.localizedDescription, needsLogin: needsLogin)
         }
+    }
 
-        var carrierReceive: [ParcelItem] = []
-        var carrierSent: [ParcelItem] = []
+    /// Independent channels overlap network waits; each channel retains ordered pagination.
+    /// Never split an old merged record back into channels (metadata may belong to another account).
+    static func fetchMerged() async throws -> FetchResult {
         try Task.checkCancellation()
-        if ZTOClient.isLoggedIn {
-            do {
-                let result = try await ZTOClient.shared.parcels()
-                carrierReceive += result.receive
-                carrierSent += result.sent
+        let keys = await identities()
+        try Task.checkCancellation()
+        guard !keys.isEmpty else { throw MtopError.noLogin }
+        let previous = loadChannels()
+        async let cainiao = fetch(.cainiao, enabled: keys[.cainiao] != nil)
+        async let zto = fetch(.zto, enabled: keys[.zto] != nil)
+        async let yto = fetch(.yto, enabled: keys[.yto] != nil)
+        let outcomes: [(Channel, Outcome)] = try await [(.cainiao, cainiao), (.zto, zto), (.yto, yto)]
+        try Task.checkCancellation()
+        let current = await identities()
+        try Task.checkCancellation()
+        guard current == keys else { throw MtopError.api("账号已变更，请重新同步") }
+        var channels: [Channel: ChannelCache] = [:]
+        var errors: [String] = []
+        var needsLogin = keys[.cainiao] == nil
+        var succeeded = 0
+        for (channel, outcome) in outcomes {
+            guard let key = keys[channel] else { continue }
+            switch outcome {
+            case .success(let items):
+                channels[channel] = ChannelCache(identity: key, packages: items)
                 succeeded += 1
-            } catch {
-                try RequestCancellation.rethrowIfCancelled(error)
-                errors.append((error as? CarrierError)?.errorDescription
-                              ?? "中通：" + error.localizedDescription)
+            case .failed(let message, let login):
+                errors.append(message)
+                if channel == .cainiao && login { needsLogin = true }
+                if let old = previous[channel], old.identity == key { channels[channel] = old }
+            case .skipped: break
             }
         }
-        try Task.checkCancellation()
-        if YTOClient.isLoggedIn {
-            do {
-                let result = try await YTOClient.shared.parcels()
-                carrierReceive += result.receive
-                carrierSent += result.sent
-                succeeded += 1
-            } catch {
-                try RequestCancellation.rethrowIfCancelled(error)
-                errors.append((error as? CarrierError)?.errorDescription
-                              ?? "圆通：" + error.localizedDescription)
-            }
+        guard succeeded > 0 else { throw MtopError.api(errors.joined(separator: "\n")) }
+        // On first upgrade, the legacy merged cache has no verifiable per-channel identity.
+        // If an enabled channel fails before its first new snapshot, keep the old aggregate.
+        if channels.count < keys.count, previous.isEmpty, !loadCache().isEmpty {
+            throw MtopError.api(errors.joined(separator: "\n") + "\n首次升级同步未完整完成，保留旧缓存")
         }
-
-        try Task.checkCancellation()
-        guard succeeded > 0 else {
-            throw MtopError.api(errors.joined(separator: "\n"))
+        let ca = channels[.cainiao]?.packages ?? []
+        let carrier = (channels[.zto]?.packages ?? []) + (channels[.yto]?.packages ?? [])
+        let received = ParcelMerger.merge(cainiao: ca.filter { $0.isSentParcel != true },
+                                          carriers: carrier.filter { $0.isSentParcel != true })
+        var sentSeen = Set<String>()
+        let sent = (ca + carrier).filter {
+            $0.isSentParcel == true && sentSeen.insert($0.mailNo.uppercased()).inserted
         }
-        let merged = ParcelMerger.merge(cainiao: cainiao, carriers: carrierReceive)
-        return FetchResult(packages: merged + carrierSent,
-                           errors: errors,
-                           cainiaoNeedsLogin: needsLogin)
+        try Task.checkCancellation()
+        try saveChannels(channels)
+        return FetchResult(packages: received + sent, errors: errors, cainiaoNeedsLogin: needsLogin)
     }
 
     /// 后台检查：拉最新列表，和缓存对比，新到站发通知。

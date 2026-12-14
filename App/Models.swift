@@ -155,3 +155,34 @@ enum TrackingNumber {
         }
     }
 }
+
+
+/// Only idempotent reads may use this bounded retry policy. Authentication,
+/// verification, SMS, rate-limit and application errors are not retried.
+enum ReadRequestPolicy {
+    static func retryableHTTP(_ code: Int) -> Bool {
+        [502, 503, 504].contains(code)
+    }
+
+    static func retryableError(_ error: Error) -> Bool {
+        let ns = error as NSError
+        return ns.domain == NSURLErrorDomain &&
+            [NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost,
+             NSURLErrorCannotConnectToHost].contains(ns.code)
+    }
+
+    static func retryDelay() async throws {
+        try Task.checkCancellation()
+        try await Task.sleep(nanoseconds: 800_000_000)
+    }
+}
+
+/// A bounded pagination decision based on the actual raw page size.
+enum ReadPagination {
+    static func hasMore(page: Int, rawCount: Int, pageSize: Int,
+                        accumulated: Int, totalPages: Int?, totalCount: Int?) -> Bool {
+        if let pages = totalPages, pages > 0 { return page < pages }
+        if let count = totalCount, count >= 0 { return accumulated < count }
+        return rawCount >= pageSize
+    }
+}
