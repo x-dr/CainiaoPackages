@@ -10,11 +10,14 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+
 permissions:
   contents: read
+
 concurrency:
   group: ipa-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
 jobs:
   build:
     runs-on: macos-15
@@ -66,6 +69,7 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
+
   release:
     needs: build
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
@@ -91,6 +95,7 @@ jobs:
           set -euo pipefail
           tag="v${VERSION}-build${BUILD_NUMBER}-${GITHUB_SHA:0:12}"
           title="CainiaoPackages v${VERSION} (Build ${BUILD_NUMBER}, ${GITHUB_SHA:0:7})"
+          # Existing releases are immutable from CI: re-runs never overwrite assets.
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets,isDraft > existing.json 2>/dev/null; then
             if jq -e '.isDraft == false and ([.assets[].name] | index("CainiaoPackages-unsigned.ipa") != null and index("CainiaoPackages-unsigned.ipa.sha256") != null)' existing.json >/dev/null; then
               echo "Release $tag already exists with both assets."
@@ -99,6 +104,7 @@ jobs:
             echo "::error::Release $tag exists but is incomplete. Inspect it before retrying."
             exit 1
           fi
+          # Do not publish a superseded main commit as Latest.
           main_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
           if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
             echo "A newer main commit exists; skipping superseded release."
