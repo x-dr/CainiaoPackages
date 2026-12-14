@@ -31,9 +31,7 @@ enum PhoneInput {
     }
 }
 
-/// 账号页：淘宝（菜鸟）/ 中通 / 圆通 登录状态与登录入口。
-/// 中通短信发码要过滑块，优先密码登录（免滑块），或官网 WebView 登录后取 cookie；
-/// 圆通图形码+短信纯原生。登录成功后回调刷新列表。
+/// 账号管理：仅显示本机登录凭据状态，不把未验证的会话当成在线账号。
 struct AccountsView: View {
     @Environment(\.dismiss) private var dismiss
     var onDone: () -> Void
@@ -41,58 +39,88 @@ struct AccountsView: View {
     @State private var showTaobao = false
     @State private var showZTOLogin = false
     @State private var showYTOLogin = false
+    @State private var taobaoSaved: Bool?
     @State private var ztoLoggedIn = ZTOClient.isLoggedIn
     @State private var ytoLoggedIn = YTOClient.isLoggedIn
+    @State private var logoutTarget: Carrier?
+    @State private var confirmLogout = false
+
+    private enum Carrier {
+        case zto, yto
+
+        var title: String {
+            self == .zto ? "中通" : "圆通"
+        }
+    }
 
     var body: some View {
         NavigationStack {
-            List {
-                Section("菜鸟（淘宝账号）") {
-                    Button("登录淘宝账号") { showTaobao = true }
-                }
-                Section("中通快递") {
-                    if ztoLoggedIn {
-                        LabeledContent("状态", value: "已登录 \(masked(ZTOClient.phone))")
-                        Button("退出中通登录", role: .destructive) {
-                            ZTOClient.logout()
-                            ztoLoggedIn = false
-                            onDone()
-                        }
-                    } else {
-                        LabeledContent("状态", value: "未登录")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("账号管理")
+                            .font(.title2.bold())
+                        Text("连接快递平台，统一查看包裹。")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     }
-                    Button(ztoLoggedIn ? "重新登录中通" : "登录中通") {
-                        showZTOLogin = true
+                    .padding(.bottom, 3)
+
+                    accountCard(
+                        title: "淘宝 / 菜鸟", subtitle: "淘宝账号 · 菜鸟包裹",
+                        symbol: "bag.fill", color: .orange,
+                        connected: taobaoSaved, phone: "",
+                        login: { showTaobao = true }
+                    )
+
+                    accountCard(
+                        title: "中通快递", subtitle: "收件 · 寄件 · 亲友件",
+                        symbol: "shippingbox.fill", color: .blue,
+                        connected: ztoLoggedIn, phone: ZTOClient.phone,
+                        login: { showZTOLogin = true },
+                        logout: { requestLogout(.zto) }
+                    )
+
+                    accountCard(
+                        title: "圆通速递", subtitle: "收件 · 寄件",
+                        symbol: "shippingbox.fill", color: .purple,
+                        connected: ytoLoggedIn, phone: YTOClient.phone,
+                        login: { showYTOLogin = true },
+                        logout: { requestLogout(.yto) }
+                    )
+
+                    VStack(alignment: .leading, spacing: 9) {
+                        Label("包裹同步", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.subheadline.weight(.semibold))
+                        Text("不同平台的收件按运单号合并去重；可在首页切换淘宝、中通和圆通查看各渠道包裹。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Divider()
+                        Label("隐私与安全", systemImage: "lock.shield")
+                            .font(.subheadline.weight(.semibold))
+                        Text("中通、圆通 Token 保存在本机 Keychain，淘宝登录凭据保存在 WebKit Cookie。已保存凭据不代表会话一定有效，过期时请重新登录。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                    .background(ParcelAppearance.card, in: RoundedRectangle(cornerRadius: 16))
                 }
-                Section("圆通速递") {
-                    if ytoLoggedIn {
-                        LabeledContent("状态", value: "已登录 \(masked(YTOClient.phone))")
-                        Button("退出圆通登录", role: .destructive) {
-                            YTOClient.logout()
-                            ytoLoggedIn = false
-                            onDone()
-                        }
-                    } else {
-                        LabeledContent("状态", value: "未登录")
-                    }
-                    Button(ytoLoggedIn ? "重新登录圆通" : "登录圆通") {
-                        showYTOLogin = true
-                    }
-                }
-                Section {
-                    Text("中通/圆通登录后，收件会与菜鸟按运单号合并去重（补漏件与取件码），寄件在「寄件」Tab。token 只存在本机 Keychain。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+                .padding(16)
             }
+            .background(ParcelAppearance.canvas)
             .navigationTitle("账号")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
+                        .fontWeight(.semibold)
                 }
             }
-            .sheet(isPresented: $showTaobao) {
+            .task { await refreshLocalStatus() }
+            .sheet(isPresented: $showTaobao, onDismiss: {
+                Task { await refreshLocalStatus() }
+            }) {
                 LoginView { onDone() }
             }
             .sheet(isPresented: $showZTOLogin) {
@@ -107,11 +135,109 @@ struct AccountsView: View {
                     onDone()
                 }
             }
+            .alert("退出登录？", isPresented: $confirmLogout) {
+                Button("取消", role: .cancel) { logoutTarget = nil }
+                Button("退出登录", role: .destructive) {
+                    guard let target = logoutTarget else { return }
+                    switch target {
+                    case .zto:
+                        ZTOClient.logout()
+                        ztoLoggedIn = false
+                    case .yto:
+                        YTOClient.logout()
+                        ytoLoggedIn = false
+                    }
+                    logoutTarget = nil
+                    onDone()
+                }
+            } message: {
+                Text("退出后将停止同步\(logoutTarget?.title ?? "")账号，重新登录即可恢复。")
+            }
         }
     }
 
+    private func requestLogout(_ carrier: Carrier) {
+        logoutTarget = carrier
+        confirmLogout = true
+    }
+
+    @MainActor
+    private func refreshLocalStatus() async {
+        let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        taobaoSaved = cookies.contains { cookie in
+            let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return (domain == "taobao.com" || domain.hasSuffix(".taobao.com"))
+                && cookie.name == "unb" && !cookie.value.isEmpty
+                && (cookie.expiresDate.map { $0 > Date() } ?? true)
+        }
+        ztoLoggedIn = ZTOClient.isLoggedIn
+        ytoLoggedIn = YTOClient.isLoggedIn
+    }
+
+    private func accountCard(
+        title: String, subtitle: String, symbol: String, color: Color,
+        connected: Bool?, phone: String,
+        login: @escaping () -> Void, logout: (() -> Void)? = nil
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: symbol)
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(color)
+                    .frame(width: 48, height: 48)
+                    .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 13))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.headline)
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary)
+                    if connected == true, !phone.isEmpty {
+                        Text(masked(phone))
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 4)
+                if let connected {
+                    ParcelBadge(
+                        title: connected ? "已保存" : "未登录",
+                        color: connected ? .green : .secondary,
+                        symbol: connected ? "checkmark.circle.fill" : nil
+                    )
+                } else {
+                    ProgressView().accessibilityLabel("检查本机登录凭据")
+                }
+            }
+
+            Divider()
+            HStack(spacing: 8) {
+                Button(action: login) {
+                    Label(connected == true ? "重新登录" : "登录账号", systemImage: "arrow.right.circle")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(color)
+                .disabled(connected == nil)
+
+                if connected == true, let logout {
+                    Button(role: .destructive, action: logout) {
+                        Text("退出登录")
+                            .font(.subheadline.weight(.medium))
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ParcelAppearance.card, in: RoundedRectangle(cornerRadius: 16))
+    }
+
     private func masked(_ phone: String) -> String {
-        guard phone.count >= 7 else { return phone }
+        guard phone.count >= 7 else { return "****" }
         return String(phone.prefix(3)) + "****" + String(phone.suffix(4))
     }
 }
