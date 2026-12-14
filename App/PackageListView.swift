@@ -78,9 +78,6 @@ struct PackageListView: View {
     var body: some View {
         NavigationStack {
             List {
-                if tab != .manual && !store.expiredChannels.isEmpty {
-                    expiredAccountSection
-                }
                 if let message = store.errorMessage, tab != .manual {
                     Section {
                         VStack(alignment: .leading, spacing: 8) {
@@ -180,22 +177,21 @@ struct PackageListView: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityAddTraits(tab == t ? .isSelected : [])
+                            .accessibilityHint(isExpired(t) ? "历史包裹可查看，长按可重新登录" : "")
+                            .contextMenu {
+                                if isExpired(t), let channel = accountChannel(t.accountSource) {
+                                    Button {
+                                        loginChannel = channel
+                                    } label: {
+                                        Label("重新登录" + channel.title, systemImage: "arrow.right.circle")
+                                    }
+                                }
+                            }
                         }
                     }
                     .padding(4)
                     .background(ParcelAppearance.muted, in: RoundedRectangle(cornerRadius: 12))
                     .padding(.horizontal, 16)
-                    if let date = store.lastUpdated {
-                        HStack(spacing: 5) {
-                            Image(systemName: "clock").accessibilityHidden(true)
-                            Text("最近同步")
-                            Text(date, style: .relative)
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 20)
-                    }
 
                     ScrollViewReader { proxy in
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -236,7 +232,19 @@ struct PackageListView: View {
             .refreshable { await store.refresh() }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("账号") { showLogin = true }
+                    Button {
+                        showLogin = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("账号")
+                            if !store.expiredChannels.isEmpty {
+                                Image(systemName: "exclamationmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                    .accessibilityLabel(store.expiredChannels.isEmpty ? "账号管理" : "账号管理，存在登录过期账号")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -312,26 +320,12 @@ struct PackageListView: View {
         }
     }
 
-    private var expiredAccountSection: some View {
-        Section {
-            ForEach(store.expiredChannels) { channel in
-                VStack(alignment: .leading, spacing: 8) {
-                    Label(channel.title + "账号登录已过期", systemImage: "person.crop.circle.badge.exclamationmark")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.orange)
-                    Text("已暂停此账号的同步，历史包裹仍可查看。其他账号不受影响。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    Button {
-                        loginChannel = channel
-                    } label: {
-                        Label("重新登录" + channel.title, systemImage: "arrow.right.circle")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(minHeight: 44)
-                    }
-                    .buttonStyle(.borderless)
-                }
-                .padding(.vertical, 4)
-            }
+    private func accountChannel(_ account: ParcelAccountSource?) -> PackageStore.Channel? {
+        switch account {
+        case .cainiao: return .cainiao
+        case .zto: return .zto
+        case .yto: return .yto
+        default: return nil
         }
     }
 
@@ -363,19 +357,25 @@ struct PackageListView: View {
         let received = items.filter { $0.isSentParcel != true }
         let sent = items.filter { $0.isSentParcel == true }
         let message = accountEmptyTitle(account)
-        if !store.isLoading && (items.isEmpty || message != "暂无匹配包裹") {
+        // Cached parcels remain the primary content even if the account has expired.
+        // Only show an inline account action when there is no matching parcel to browse.
+        if !store.isLoading && items.isEmpty {
             Section {
                 Text(message)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
-                if !items.isEmpty {
-                    Text("下方为上次同步缓存，可能不是最新状态。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Button {
-                    showLogin = true
-                } label: {
-                    Label("管理登录账号", systemImage: "person.crop.circle")
+                if let channel = accountChannel(account), store.accountStates[channel] == .expired {
+                    Button {
+                        loginChannel = channel
+                    } label: {
+                        Label("重新登录" + channel.title, systemImage: "arrow.right.circle")
+                    }
+                } else if let channel = accountChannel(account), store.accountStates[channel] == .notLoggedIn {
+                    Button {
+                        loginChannel = channel
+                    } label: {
+                        Label("登录" + channel.title, systemImage: "person.crop.circle")
+                    }
                 }
             }
         }

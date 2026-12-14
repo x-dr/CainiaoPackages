@@ -81,8 +81,13 @@ struct AccountsView: View {
                         Text("按运单号合并去重。未登录或已确认过期的平台不会发起列表同步请求。")
                             .font(.footnote).foregroundStyle(.secondary)
                         if let last = store.lastUpdated {
-                            Text("最近更新：" + last.formatted(date: .abbreviated, time: .shortened))
-                                .font(.footnote).foregroundStyle(.secondary)
+                            Label {
+                                Text("最近同步：" + last.formatted(
+                                    .dateTime.month().day().hour().minute().locale(Locale(identifier: "zh_CN"))))
+                            } icon: {
+                                Image(systemName: "clock")
+                            }
+                            .font(.footnote).foregroundStyle(.secondary)
                         }
                         Divider()
                         Label("隐私与安全", systemImage: "lock.shield")
