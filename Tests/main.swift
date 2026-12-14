@@ -218,3 +218,25 @@ var ztoOwn = ztoFixture
 ztoOwn["isReceiver"] = true
 precondition(ZTOParcelParser.parse(ztoOwn, sent: false)?.isFriend == false)
 print("ZTO WAP parser regression checks passed")
+
+
+// Cancellation is not a provider error; classify by type/domain/code, never text.
+precondition(RequestCancellation.isCancellation(CancellationError()))
+precondition(RequestCancellation.isCancellation(URLError(.cancelled)))
+precondition(RequestCancellation.isCancellation(NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)))
+precondition(!RequestCancellation.isCancellation(URLError(.timedOut)))
+precondition(!RequestCancellation.isCancellation(NSError(domain: "Other", code: NSURLErrorCancelled)))
+do {
+    try RequestCancellation.rethrowIfCancelled(URLError(.cancelled))
+    preconditionFailure("URLSession cancellation must be propagated")
+} catch is CancellationError {
+} catch {
+    preconditionFailure("unexpected cancellation type")
+}
+precondition(TrackingNumber.normalize("  test-123\n") == "TEST-123")
+precondition(TrackingNumber.isValid(" test-123 "))
+precondition(!TrackingNumber.isValid("TEST 123"))
+precondition(!TrackingNumber.isValid("测试123"))
+precondition(!TrackingNumber.isValid("12"))
+precondition(!TrackingNumber.isValid(String(repeating: "A", count: 65)))
+print("Cancellation and tracking number regression checks passed")

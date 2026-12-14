@@ -1,9 +1,16 @@
 import SwiftUI
 import UIKit
 
-/// 快递查询：输入任意运单号查轨迹（菜鸟详情接口 + 淘宝轨迹兜底）。
+/// 查询由 View 生命周期管理；返回首页后取消请求，不发布错误或过期结果。
 struct QueryView: View {
     var initialMailNo: String = ""
+    var onSaved: () -> Void = {}
+
+    private struct Request: Hashable {
+        let id = UUID()
+        let mailNo: String
+    }
+
     @State private var mailNo = ""
     @State private var company = ""
     @State private var status = ""
@@ -11,6 +18,11 @@ struct QueryView: View {
     @State private var loading = false
     @State private var error: String?
     @State private var queried = ""
+    @State private var request: Request?
+    @State private var initialized = false
+    @State private var saved = false
+    @State private var confirmClear = false
+    @FocusState private var inputFocused: Bool
     @AppStorage("queryHistory") private var historyRaw = ""
 
     private var history: [String] {
@@ -20,44 +32,110 @@ struct QueryView: View {
     var body: some View {
         List {
             Section {
-                HStack {
-                    TextField("输入运单号", text: $mailNo)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.characters)
-                        .submitLabel(.search)
-                        .onSubmit { Task { await query() } }
-                    Button {
-                        if let s = UIPasteboard.general.string {
-                            mailNo = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                VStack(alignment: .leading, spacing: 12) {
+                    Label("查询快递", systemImage: "shippingbox")
+                        .font(.headline)
+                    Text("输入运单号，查看物流动态。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField("输入运单号", text: $mailNo)
+                            .font(.body.monospacedDigit())
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.characters)
+                            .submitLabel(.search)
+                            .focused($inputFocused)
+                            .disabled(loading)
+                            .onSubmit { beginQuery() }
+                        if !mailNo.isEmpty {
+                            Button {
+                                mailNo = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("清除运单号")
+                            .disabled(loading)
                         }
+                        Button {
+                            if let text = UIPasteboard.general.string {
+                                mailNo = TrackingNumber.normalize(text)
+                            }
+                        } label: {
+                            Image(systemName: "doc.on.clipboard")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("粘贴运单号")
+                        .disabled(loading)
+                    }
+                    .padding(12)
+                    .background(ParcelAppearance.muted, in: RoundedRectangle(cornerRadius: 12))
+                    if !mailNo.isEmpty && !TrackingNumber.isValid(mailNo) {
+                        Text("请输入 4–64 位字母、数字或连字符。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Button {
+                        beginQuery()
                     } label: {
-                        Image(systemName: "doc.on.clipboard")
+                        HStack(spacing: 8) {
+                            if loading { ProgressView().tint(.white) }
+                            else { Image(systemName: "magnifyingglass") }
+                            Text(loading ? "查询中…" : "查询物流")
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(loading || !TrackingNumber.isValid(mailNo))
                 }
-                Button {
-                    Task { await query() }
-                } label: {
-                    if loading {
-                        HStack { ProgressView(); Text("查询中…") }
-                    } else {
-                        Text("查询").frame(maxWidth: .infinity)
-                    }
-                }
-                .disabled(loading || mailNo.trimmingCharacters(in: .whitespaces).isEmpty)
+                .padding(.vertical, 6)
             }
 
             if !queried.isEmpty {
                 Section {
-                    CopyableParcelField("运单号", value: queried, monospaced: true)
-                    CopyableParcelField("快递公司", value: company)
-                    CopyableParcelField("状态", value: status)
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text(company.isEmpty ? "物流查询结果" : company).font(.headline)
+                            Spacer()
+                            if !status.isEmpty { ParcelBadge(title: status, color: .accentColor) }
+                        }
+                        HStack {
+                            Text(queried).font(.subheadline.monospaced()).textSelection(.enabled)
+                            Spacer(minLength: 4)
+                            Button {
+                                UIPasteboard.general.string = queried
+                                UISelectionFeedbackGenerator().selectionChanged()
+                            } label: { Image(systemName: "doc.on.doc") }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("复制运单号")
+                        }
+                        if saved {
+                            Label("已添加到手动查询", systemImage: "checkmark.circle")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
                 }
+
                 Section("物流轨迹") {
-                    if let error {
-                        Text(error).foregroundStyle(.red)
-                    } else if nodes.isEmpty && !loading {
-                        Text("暂无轨迹，可能单号有误或尚未揽收").foregroundStyle(.secondary)
+                    if loading {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("正在获取物流轨迹…").font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    } else if let error {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Label("查询失败", systemImage: "exclamationmark.circle")
+                                .font(.subheadline.weight(.semibold)).foregroundStyle(.orange)
+                            Text(error).font(.caption).foregroundStyle(.secondary)
+                            Button("重新查询") { mailNo = queried; beginQuery() }
+                                .font(.subheadline.weight(.medium)).buttonStyle(.borderless)
+                        }
+                        .padding(.vertical, 5)
+                    } else if nodes.isEmpty {
+                        Label("暂无轨迹，可能尚未揽收或单号有误", systemImage: "shippingbox")
+                            .font(.subheadline).foregroundStyle(.secondary)
                     } else {
                         ForEach(Array(nodes.enumerated()), id: \.offset) { index, node in
                             ParcelTraceRow(node: node, isFirst: index == 0, isLast: index == nodes.count - 1)
@@ -68,57 +146,118 @@ struct QueryView: View {
             }
 
             if !history.isEmpty {
-                Section("最近查询") {
+                Section {
                     ForEach(history, id: \.self) { item in
-                        Button(item) {
+                        Button {
                             mailNo = item
-                            Task { await query() }
+                            beginQuery()
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "clock.arrow.circlepath").foregroundStyle(.secondary)
+                                Text(item).font(.subheadline.monospacedDigit()).foregroundStyle(.primary)
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                            }
+                            .padding(.vertical, 4)
                         }
-                        .foregroundStyle(.primary)
+                        .buttonStyle(.plain)
+                        .disabled(loading)
+                        .contextMenu { ParcelCopyButton(title: "复制运单号", value: item) }
+                        .swipeActions {
+                            Button("删除", role: .destructive) {
+                                historyRaw = history.filter { $0 != item }.joined(separator: ",")
+                            }
+                        }
                     }
-                    Button("清空记录", role: .destructive) { historyRaw = "" }
+                } header: {
+                    HStack {
+                        Text("最近查询")
+                        Spacer()
+                        Button("清空") { confirmClear = true }
+                            .font(.caption.weight(.medium))
+                            .disabled(loading)
+                    }
+                }
+            } else if queried.isEmpty {
+                Section {
+                    Label("查询成功的包裹会自动保存到首页「手动」分类。", systemImage: "clock")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
-        .task {
-            if mailNo.isEmpty && !initialMailNo.isEmpty {
-                mailNo = initialMailNo
-                await query()
-            }
-        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(ParcelAppearance.canvas)
         .navigationTitle("快递查询")
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("清空最近查询记录？", isPresented: $confirmClear, titleVisibility: .visible) {
+            Button("清空记录", role: .destructive) { historyRaw = "" }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("已保存的手动包裹不受影响。")
+        }
+        .onAppear {
+            guard !initialized else { return }
+            initialized = true
+            if !initialMailNo.isEmpty {
+                mailNo = initialMailNo
+                beginQuery()
+            }
+        }
+        .task(id: request) {
+            guard let work = request else { return }
+            await query(work)
+        }
+        .onDisappear {
+            request = nil
+            loading = false
+        }
     }
 
-    private func query() async {
-        let no = mailNo.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard !no.isEmpty, !loading else { return }
+    private func beginQuery() {
+        let no = TrackingNumber.normalize(mailNo)
+        guard TrackingNumber.isValid(no), !loading else { return }
+        inputFocused = false
         mailNo = no
-        loading = true
+        queried = no
+        company = ""
+        status = ""
+        nodes = []
         error = nil
-        defer { loading = false }
+        saved = false
+        loading = true
+        request = Request(mailNo: no)
+    }
+
+    private func query(_ work: Request) async {
+        guard request == work else { return }
+        defer { if request == work { loading = false } }
         do {
-            let result = try await MtopClient.shared.traceDetailed(mailNo: no)
-            queried = no
-            company = result.company
-            status = result.status
+            try Task.checkCancellation()
+            let result = try await MtopClient.shared.traceDetailed(mailNo: work.mailNo)
+            try Task.checkCancellation()
+            guard request == work else { return }
+            // Only fill metadata from an exact waybill match; never infer company
+            // or delivery status from a number prefix.
+            let cached = PackageStore.loadCache().first { $0.mailNo.caseInsensitiveCompare(work.mailNo) == .orderedSame }
+            let manual = ManualStore.load().first { $0.mailNo.caseInsensitiveCompare(work.mailNo) == .orderedSame }
+            company = result.company.isEmpty ? (cached?.company ?? manual?.company ?? "") : result.company
+            status = result.status.isEmpty ? (cached?.statusText ?? manual?.status ?? "") : result.status
             nodes = result.nodes
-            if !result.nodes.isEmpty {
+            if !nodes.isEmpty {
                 ManualStore.upsert(ManualParcel(
-                    mailNo: no, company: result.company, status: result.status,
-                    latest: result.nodes.first?.text ?? "", updatedAt: Date()))
+                    mailNo: work.mailNo, company: company, status: status,
+                    latest: nodes.first?.text ?? "", updatedAt: Date()))
+                saved = true
+                onSaved()
             }
-            var h = history.filter { $0 != no }
-            h.insert(no, at: 0)
+            var h = history.filter { $0 != work.mailNo }
+            h.insert(work.mailNo, at: 0)
             historyRaw = h.prefix(10).joined(separator: ",")
-        } catch let e as MtopError {
-            queried = no
-            nodes = []
-            error = e.errorDescription
         } catch {
-            queried = no
-            nodes = []
-            self.error = error.localizedDescription
+            guard request == work, !Task.isCancelled,
+                  !RequestCancellation.isCancellation(error) else { return }
+            self.error = (error as? MtopError)?.errorDescription ?? error.localizedDescription
         }
     }
 }

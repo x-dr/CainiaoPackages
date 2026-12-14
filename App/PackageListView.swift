@@ -68,13 +68,35 @@ struct PackageListView: View {
         case .taobao: return accountParcels(.cainiao).count
         case .zto: return accountParcels(.zto).count
         case .yto: return accountParcels(.yto).count
-        case .manual: return ManualStore.load().count
+        case .manual:
+            _ = manualVersion
+            return ManualStore.load().count
         }
     }
 
     var body: some View {
         NavigationStack {
             List {
+                if let message = store.errorMessage, tab != .manual {
+                    Section {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label("同步提示", systemImage: "exclamationmark.triangle")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.orange)
+                            Text(message).font(.caption).foregroundStyle(.secondary)
+                            HStack {
+                                Button("重试") { Task { await store.refresh() } }
+                                    .disabled(store.isLoading)
+                                Spacer()
+                                if store.needsLogin { Button("账号管理") { showLogin = true } }
+                                Button("关闭") { store.errorMessage = nil }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.borderless)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
                 if store.needsLogin && (tab.accountSource == nil || tab == .taobao) {
                     Section {
                         Button("登录淘宝账号（菜鸟）") { showLogin = true }
@@ -204,7 +226,7 @@ struct PackageListView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     NavigationLink {
-                        QueryView()
+                        QueryView(onSaved: { manualVersion += 1 })
                     } label: {
                         Image(systemName: "magnifyingglass")
                     }
@@ -220,7 +242,7 @@ struct PackageListView: View {
                 }
             }
             .overlay {
-                if tab != .manual && tab.accountSource == nil && count(tab) == 0 && !store.isLoading {
+                if tab != .manual && tab.accountSource == nil && count(tab) == 0 && !store.isLoading && store.errorMessage == nil {
                     VStack(spacing: 8) {
                         Image(systemName: "shippingbox")
                             .font(.largeTitle).foregroundStyle(.secondary)
@@ -233,16 +255,6 @@ struct PackageListView: View {
                     .allowsHitTesting(false)
                 }
             }
-            .alert("提示", isPresented: Binding(
-                get: { store.errorMessage != nil && !store.packages.isEmpty },
-                set: { if !$0 { store.errorMessage = nil } })) {
-                Button("好", role: .cancel) {}
-                if store.needsLogin {
-                    Button("去登录") { showLogin = true }
-                }
-            } message: {
-                Text(store.errorMessage ?? "")
-            }
             .sheet(isPresented: $showFilters) {
                 ParcelFilterView(parcels: searchResults.filter { tab.accountSource?.matches($0) ?? true }, draft: parcelFilter) { selection in
                     parcelFilter = selection
@@ -252,8 +264,9 @@ struct PackageListView: View {
             .sheet(isPresented: $showLogin) {
                 AccountsView { Task { await store.refresh() } }
             }
-            .task { await store.refresh() }
         }
+        // This task belongs to the navigation container, not a pushed-away List.
+        .task { await store.refresh() }
     }
 
     private func accountParcels(_ account: ParcelAccountSource) -> [ParcelItem] {
@@ -304,7 +317,7 @@ struct PackageListView: View {
                 .disabled(refreshingManual)
                 ForEach(items) { item in
                     NavigationLink {
-                        QueryView(initialMailNo: item.mailNo)
+                        QueryView(initialMailNo: item.mailNo, onSaved: { manualVersion += 1 })
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
@@ -347,11 +360,18 @@ struct PackageListView: View {
         refreshingManual = true
         defer { refreshingManual = false; manualVersion += 1 }
         for item in items {
-            if let r = try? await MtopClient.shared.traceDetailed(mailNo: item.mailNo),
-               !r.nodes.isEmpty {
-                ManualStore.upsert(ManualParcel(
-                    mailNo: item.mailNo, company: r.company, status: r.status,
-                    latest: r.nodes.first?.text ?? "", updatedAt: Date()))
+            do {
+                try Task.checkCancellation()
+                let r = try await MtopClient.shared.traceDetailed(mailNo: item.mailNo)
+                try Task.checkCancellation()
+                if !r.nodes.isEmpty {
+                    ManualStore.upsert(ManualParcel(
+                        mailNo: item.mailNo, company: r.company.isEmpty ? item.company : r.company,
+                        status: r.status.isEmpty ? item.status : r.status,
+                        latest: r.nodes.first?.text ?? "", updatedAt: Date()))
+                }
+            } catch {
+                if Task.isCancelled || RequestCancellation.isCancellation(error) { return }
             }
         }
     }
@@ -545,11 +565,13 @@ struct PackageDetailView: View {
     }
 
     private func loadTrace() async {
+        guard !Task.isCancelled else { return }
         let source = parcel.carrierSource ?? ""
         // 中通详情能补取件码/驿站，优先；失败再退菜鸟轨迹。
         if source.contains("中通") {
             do {
                 let detail = try await ZTOClient.shared.detail(mailNo: parcel.mailNo)
+                guard !Task.isCancelled else { return }
                 extraPickupCode = detail.pickupCode
                 extraStation = detail.station
                 extraStationAddress = detail.stationAddress
@@ -558,36 +580,45 @@ struct PackageDetailView: View {
                     return
                 }
             } catch {
+                guard !Task.isCancelled, !RequestCancellation.isCancellation(error) else { return }
                 self.error = (error as? CarrierError)?.errorDescription
                     ?? error.localizedDescription
             }
-            if let trace = try? await ZTOClient.shared.trace(mailNo: parcel.mailNo),
-               !trace.isEmpty {
-                nodes = trace
-                error = nil
-                return
+            do {
+                let trace = try await ZTOClient.shared.trace(mailNo: parcel.mailNo)
+                guard !Task.isCancelled else { return }
+                if !trace.isEmpty { nodes = trace; error = nil; return }
+            } catch {
+                guard !Task.isCancelled, !RequestCancellation.isCancellation(error) else { return }
             }
         }
         if source.contains("圆通") {
             do {
                 let trace = try await YTOClient.shared.trace(mailNo: parcel.mailNo)
+                guard !Task.isCancelled else { return }
                 if !trace.isEmpty {
                     nodes = trace
+                    error = nil
                     return
                 }
             } catch {
+                guard !Task.isCancelled, !RequestCancellation.isCancellation(error) else { return }
                 self.error = (error as? CarrierError)?.errorDescription
                     ?? error.localizedDescription
             }
         }
         do {
+            let trace: [TraceNode]
             if usesJD {
-                nodes = try await JDClient.shared.trace(mailNo: parcel.mailNo)
+                trace = try await JDClient.shared.trace(mailNo: parcel.mailNo)
             } else {
-                nodes = try await MtopClient.shared.trace(mailNo: parcel.mailNo)
+                trace = try await MtopClient.shared.trace(mailNo: parcel.mailNo)
             }
+            guard !Task.isCancelled else { return }
+            nodes = trace
             if !nodes.isEmpty { error = nil }
         } catch {
+            guard !Task.isCancelled, !RequestCancellation.isCancellation(error) else { return }
             if nodes.isEmpty {
                 self.error = (error as? MtopError)?.errorDescription
                     ?? error.localizedDescription

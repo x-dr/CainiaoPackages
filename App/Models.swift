@@ -127,3 +127,31 @@ enum MtopError: LocalizedError {
         }
     }
 }
+
+
+/// URLSession can surface task cancellation as NSURLErrorDomain/-999 instead of
+/// CancellationError. Keep this classification independent of localized messages.
+enum RequestCancellation {
+    static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        let ns = error as NSError
+        return ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled
+    }
+
+    static func rethrowIfCancelled(_ error: Error) throws {
+        if Task.isCancelled || isCancellation(error) { throw CancellationError() }
+    }
+}
+
+enum TrackingNumber {
+    static func normalize(_ input: String) -> String {
+        input.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    }
+
+    static func isValid(_ input: String) -> Bool {
+        let value = normalize(input)
+        return (4...64).contains(value.count) && value.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || $0 == 45
+        }
+    }
+}

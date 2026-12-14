@@ -41,6 +41,7 @@ actor MtopClient {
         for _ in 0..<3 {
             try Task.checkCancellation()
             let cookies = await taobaoCookies()
+            try Task.checkCancellation()
             guard cookies.contains(where: { $0.name == "unb" && !$0.value.isEmpty }) else {
                 throw MtopError.noLogin
             }
@@ -66,6 +67,7 @@ actor MtopClient {
             req.setValue(cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; "),
                          forHTTPHeaderField: "Cookie")
             let (body, resp) = try await session.data(for: req)
+            try Task.checkCancellation()
             guard let http = resp as? HTTPURLResponse else { throw MtopError.badResponse }
             await absorb(http, url: comps.url!)  // token 轮换写回 WebKit 存储
             try Task.checkCancellation()
@@ -165,13 +167,18 @@ actor MtopClient {
         }
 
         var cpCode = ""
-        if let cp = try? await mtop(
-            "mtop.taobao.logisticsDetailTraceQueryService.queryCpByMailNo",
-            data: ["mailNo": mailNo]),
-           let result = (cp["data"] as? [String: Any])?["result"] as? [[String: Any]],
-           let first = result.first {
-            cpCode = str(first, "tpCode", "cpCode")
+        do {
+            let cp = try await mtop(
+                "mtop.taobao.logisticsDetailTraceQueryService.queryCpByMailNo",
+                data: ["mailNo": mailNo])
+            if let result = (cp["data"] as? [String: Any])?["result"] as? [[String: Any]],
+               let first = result.first {
+                cpCode = str(first, "tpCode", "cpCode")
+            }
+        } catch {
+            try RequestCancellation.rethrowIfCancelled(error)
         }
+        try Task.checkCancellation()
         let alternate = try await mtop(
             "mtop.taobao.logisticstracedetailservice.queryalltrace",
             data: ["mailNo": mailNo, "cpCode": cpCode, "actor": "RECEIVER",

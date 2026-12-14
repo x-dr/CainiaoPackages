@@ -42,6 +42,7 @@ final class PackageStore: ObservableObject {
     /// 菜鸟 + 中通 + 圆通合并拉取。单家失败不拖垮其他家，错误汇总展示；
     /// 三家全失败（且至少一家尝试过）才抛错，避免覆盖有效缓存。
     static func fetchMerged() async throws -> FetchResult {
+        try Task.checkCancellation()
         var errors: [String] = []
         var needsLogin = false
         var succeeded = 0
@@ -51,44 +52,45 @@ final class PackageStore: ObservableObject {
             cainiao = try await MtopClient.shared.packages()
             succeeded += 1
         } catch let e as MtopError {
+            try RequestCancellation.rethrowIfCancelled(e)
             if case .noLogin = e { needsLogin = true }
             if case .sessionExpired = e { needsLogin = true }
             errors.append("菜鸟：" + (e.errorDescription ?? "失败"))
-        } catch is CancellationError {
-            throw CancellationError()
         } catch {
+            try RequestCancellation.rethrowIfCancelled(error)
             errors.append("菜鸟：" + error.localizedDescription)
         }
 
         var carrierReceive: [ParcelItem] = []
         var carrierSent: [ParcelItem] = []
+        try Task.checkCancellation()
         if ZTOClient.isLoggedIn {
             do {
                 let result = try await ZTOClient.shared.parcels()
                 carrierReceive += result.receive
                 carrierSent += result.sent
                 succeeded += 1
-            } catch is CancellationError {
-                throw CancellationError()
             } catch {
+                try RequestCancellation.rethrowIfCancelled(error)
                 errors.append((error as? CarrierError)?.errorDescription
                               ?? "中通：" + error.localizedDescription)
             }
         }
+        try Task.checkCancellation()
         if YTOClient.isLoggedIn {
             do {
                 let result = try await YTOClient.shared.parcels()
                 carrierReceive += result.receive
                 carrierSent += result.sent
                 succeeded += 1
-            } catch is CancellationError {
-                throw CancellationError()
             } catch {
+                try RequestCancellation.rethrowIfCancelled(error)
                 errors.append((error as? CarrierError)?.errorDescription
                               ?? "圆通：" + error.localizedDescription)
             }
         }
 
+        try Task.checkCancellation()
         guard succeeded > 0 else {
             throw MtopError.api(errors.joined(separator: "\n"))
         }
@@ -162,14 +164,16 @@ final class PackageStore: ObservableObject {
             needsLogin = result.cainiaoNeedsLogin
             errorMessage = result.errors.isEmpty ? nil : result.errors.joined(separator: "\n")
             lastUpdated = Self.cacheDate ?? Date()
-        } catch is CancellationError {
-            // 页面离开或系统取消时保留旧数据，不弹错误。
-        } catch let e as MtopError {
-            if case .noLogin = e { needsLogin = true }
-            if case .sessionExpired = e { needsLogin = true }
-            errorMessage = e.errorDescription
         } catch {
-            errorMessage = error.localizedDescription
+            // 页面离开、系统取消及 URLSession -999 均保留旧数据，不生成提示。
+            guard !Task.isCancelled, !RequestCancellation.isCancellation(error) else { return }
+            if let e = error as? MtopError {
+                if case .noLogin = e { needsLogin = true }
+                if case .sessionExpired = e { needsLogin = true }
+                errorMessage = e.errorDescription
+            } else {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 

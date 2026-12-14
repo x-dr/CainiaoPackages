@@ -118,7 +118,9 @@ actor ZTOClient {
             req.setValue(token, forHTTPHeaderField: "x-token")
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        try Task.checkCancellation()
         let (data, resp) = try await session.data(for: req)
+        try Task.checkCancellation()
         guard let http = resp as? HTTPURLResponse else { throw CarrierError.badResponse("中通") }
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw CarrierError.api("中通\(path) HTTP \(http.statusCode)："
@@ -320,7 +322,9 @@ actor YTOClient {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
+        try Task.checkCancellation()
         let (data, resp) = try await session.data(for: req)
+        try Task.checkCancellation()
         guard let http = resp as? HTTPURLResponse else { throw CarrierError.badResponse("圆通") }
         // 响应头续存新 token
         if let newToken = http.value(forHTTPHeaderField: "jwt-token"), !newToken.isEmpty {
