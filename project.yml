@@ -31,7 +31,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.cainiaopackages
-        MARKETING_VERSION: "1.32"
+        MARKETING_VERSION: "1.35"
         CURRENT_PROJECT_VERSION: "40"
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.9"

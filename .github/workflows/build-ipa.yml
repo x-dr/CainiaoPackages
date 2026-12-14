@@ -130,10 +130,12 @@ jobs:
             echo "::error::Repository name changed during this run ($GITHUB_REPOSITORY -> $repository). Start a new workflow run on main."
             exit 1
           fi
-          tag="v${VERSION}-build${BUILD_NUMBER}-${GITHUB_SHA:0:12}"
+          tag="v${VERSION}"
           title="CainiaoPackages v${VERSION} (Build ${BUILD_NUMBER}, ${GITHUB_SHA:0:7})"
           # Existing releases are immutable from CI: re-runs never overwrite assets.
-          if gh release view "$tag" --repo "$repository" --json assets,isDraft > existing.json 2>/dev/null; then
+          if gh release view "$tag" --repo "$repository" --json assets,isDraft,tagName > existing.json 2>/dev/null; then
+            tag_sha=$(gh api "repos/$repository/commits/$tag" --jq .sha)
+            [[ "$tag_sha" == "$GITHUB_SHA" ]] || { echo "::error::Release tag $tag already refers to a different commit"; exit 1; }
             if jq -e '.isDraft == false and ([.assets[].name] | index("CainiaoPackages-unsigned.ipa") != null and index("CainiaoPackages-unsigned.ipa.sha256") != null and index("CainiaoPackages-TrollStore.tipa") != null and index("CainiaoPackages-TrollStore.tipa.sha256") != null)' existing.json >/dev/null; then
               echo "Release $tag already exists with all four assets."
               exit 0
@@ -146,6 +148,9 @@ jobs:
           if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
             echo "A newer main commit exists; skipping superseded release."
             exit 0
+          fi
+          if tag_sha=$(gh api "repos/$repository/commits/$tag" --jq .sha 2>/dev/null); then
+            [[ "$tag_sha" == "$GITHUB_SHA" ]] || { echo "::error::Tag $tag already refers to another commit"; exit 1; }
           fi
           gh release create "$tag" \
             dist/CainiaoPackages-unsigned.ipa \

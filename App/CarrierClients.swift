@@ -147,19 +147,16 @@ actor ZTOClient {
         let (data, resp) = try await readTransport(req, session: session, retry: ["/Order_GetReceiveList", "/Order_GetList", "/ec/order/queryRecieveOrderListByDc", "/ec/order/orderList"].contains(path))
         try Task.checkCancellation()
         guard let http = resp as? HTTPURLResponse else { throw CarrierError.badResponse("中通") }
-        if withToken && http.statusCode == 401 { throw CarrierError.sessionExpired("中通") }
+        if CarrierSessionStatus.ztoExpired(httpStatus: http.statusCode, code: "", authenticated: withToken) { throw CarrierError.sessionExpired("中通") }
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw CarrierError.api("中通\(path) HTTP \(http.statusCode)："
                 + (String(data: data.prefix(200), encoding: .utf8) ?? ""))
         }
-        if withToken && CarrierJSON.str(json, "statusCode", "code") == "S208" { throw CarrierError.sessionExpired("中通") }
+        if CarrierSessionStatus.ztoExpired(httpStatus: http.statusCode, code: CarrierJSON.str(json, "statusCode", "code"), authenticated: withToken) { throw CarrierError.sessionExpired("中通") }
         let status = json["status"] as? Bool ?? true
         if !status || http.statusCode != 200 {
             let code = CarrierJSON.str(json, "statusCode", "code")
             let message = CarrierJSON.str(json, "message", "msg")
-            if code == "S208" || http.statusCode == 401 {
-                throw CarrierError.sessionExpired("中通")
-            }
             throw CarrierError.api("中通\(path) 返回 \(code) \(message)（HTTP \(http.statusCode)）")
         }
         return json
@@ -353,7 +350,7 @@ actor YTOClient {
         let (data, resp) = try await readTransport(req, session: session, retry: ["/Order_GetReceiveList", "/Order_GetList", "/ec/order/queryRecieveOrderListByDc", "/ec/order/orderList"].contains(path))
         try Task.checkCancellation()
         guard let http = resp as? HTTPURLResponse else { throw CarrierError.badResponse("圆通") }
-        if withToken && http.statusCode == 401 { throw CarrierError.sessionExpired("圆通") }
+        if CarrierSessionStatus.ytoExpired(httpStatus: http.statusCode, code: "", authenticated: withToken) { throw CarrierError.sessionExpired("圆通") }
         guard let json = try? JSONSerialization.jsonObject(with: data) else {
             throw CarrierError.badResponse("圆通")
         }
@@ -365,7 +362,7 @@ actor YTOClient {
                 message = String(data: data.prefix(160), encoding: .utf8)?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             }
-            if code == "10001" || http.statusCode == 401 {
+            if CarrierSessionStatus.ytoExpired(httpStatus: http.statusCode, code: code, authenticated: withToken) {
                 throw CarrierError.sessionExpired("圆通")
             }
             throw CarrierError.api("圆通\(path) 返回 \(code) \(message)（HTTP \(http.statusCode)）")
@@ -375,7 +372,7 @@ actor YTOClient {
             let okCodes = ["", "0", "200", "success", "SUCCESS"]
             if !okCodes.contains(code) {
                 let message = CarrierJSON.str(dict, "message", "msg")
-                if code == "10001" {
+                if CarrierSessionStatus.ytoExpired(httpStatus: http.statusCode, code: code, authenticated: withToken) {
                     throw CarrierError.sessionExpired("圆通")
                 }
                 throw CarrierError.api("圆通\(path) 返回 \(code) \(message)")

@@ -4,6 +4,7 @@ import UIKit
 struct PackageListView: View {
     @StateObject private var store = PackageStore()
     @State private var showLogin = false
+    @State private var loginChannel: PackageStore.Channel?
     @State private var search = ""
     @State private var parcelFilter = ParcelFilter()
     @State private var showFilters = false
@@ -77,6 +78,9 @@ struct PackageListView: View {
     var body: some View {
         NavigationStack {
             List {
+                if tab != .manual && !store.expiredChannels.isEmpty {
+                    expiredAccountSection
+                }
                 if let message = store.errorMessage, tab != .manual {
                     Section {
                         VStack(alignment: .leading, spacing: 8) {
@@ -158,7 +162,15 @@ struct PackageListView: View {
                                 tab = t
                             } label: {
                                 VStack(spacing: 2) {
-                                    Text(t.rawValue).font(.subheadline.weight(.semibold))
+                                    HStack(spacing: 3) {
+                                        Text(t.rawValue).font(.subheadline.weight(.semibold))
+                                        if isExpired(t) {
+                                            Image(systemName: "exclamationmark.circle.fill")
+                                                .font(.caption2)
+                                                .foregroundStyle(.orange)
+                                                .accessibilityLabel("登录过期")
+                                        }
+                                    }
                                     Text("\(count(t))").font(.caption2.monospacedDigit())
                                 }
                                 .frame(maxWidth: .infinity)
@@ -275,9 +287,52 @@ struct PackageListView: View {
             .sheet(isPresented: $showLogin) {
                 AccountsView(store: store)
             }
+            .sheet(item: $loginChannel) { channel in
+                switch channel {
+                case .cainiao: LoginView { reauthenticated(channel) }
+                case .zto: ZTOLoginView { reauthenticated(channel) }
+                case .yto: YTOLoginView { reauthenticated(channel) }
+                }
+            }
         }
         // This task belongs to the navigation container, not a pushed-away List.
         .task { await store.refresh() }
+    }
+
+    private func reauthenticated(_ channel: PackageStore.Channel) {
+        Task { await store.accountDidChange(channel) }
+    }
+
+    private func isExpired(_ tab: Tab) -> Bool {
+        switch tab {
+        case .taobao: return store.accountStates[.cainiao] == .expired
+        case .zto: return store.accountStates[.zto] == .expired
+        case .yto: return store.accountStates[.yto] == .expired
+        default: return false
+        }
+    }
+
+    private var expiredAccountSection: some View {
+        Section {
+            ForEach(store.expiredChannels) { channel in
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(channel.title + "账号登录已过期", systemImage: "person.crop.circle.badge.exclamationmark")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    Text("已暂停此账号的同步，历史包裹仍可查看。其他账号不受影响。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button {
+                        loginChannel = channel
+                    } label: {
+                        Label("重新登录" + channel.title, systemImage: "arrow.right.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.borderless)
+                }
+                .padding(.vertical, 4)
+            }
+        }
     }
 
     private func accountParcels(_ account: ParcelAccountSource) -> [ParcelItem] {

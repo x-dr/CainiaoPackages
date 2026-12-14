@@ -31,7 +31,8 @@ final class PackageStore: ObservableObject {
         try data.write(to: cacheURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
-    enum Channel: String, CaseIterable, Codable {
+    enum Channel: String, CaseIterable, Codable, Identifiable {
+        var id: String { rawValue }
         case cainiao, zto, yto
         var title: String {
             switch self { case .cainiao: return "菜鸟"; case .zto: return "中通"; case .yto: return "圆通" }
@@ -54,6 +55,7 @@ final class PackageStore: ObservableObject {
     }
 
     var hasAccount: Bool { accountStates.values.contains { $0.hasCredentials } }
+    var expiredChannels: [Channel] { Channel.allCases.filter { accountStates[$0] == .expired } }
 
     func accountDidChange(_ channel: Channel) async {
         Self.accountChecks.removeValue(forKey: channel)
@@ -185,17 +187,20 @@ final class PackageStore: ObservableObject {
                 succeeded += 1
             case .failed(let message, let login):
                 accountChecks[channel] = (key, login ? .expired : .failed)
-                errors.append(message)
+                if !login { errors.append(message) }
                 if let old = previous[channel], old.identity == key { channels[channel] = old }
             case .skipped:
                 if let old = previous[channel], old.identity == key { channels[channel] = old }
             }
         }
-        guard succeeded > 0 else { throw MtopError.api(errors.joined(separator: "\n")) }
+        guard succeeded > 0 else {
+            if errors.isEmpty { throw MtopError.sessionExpired }
+            throw MtopError.api(errors.joined(separator: "\n"))
+        }
         // On first upgrade, the legacy merged cache has no verifiable per-channel identity.
         // If an enabled channel fails before its first new snapshot, keep the old aggregate.
         if channels.count < keys.count, previous.isEmpty, !loadCache().isEmpty {
-            throw MtopError.api(errors.joined(separator: "\n") + "\n首次升级同步未完整完成，保留旧缓存")
+            throw MtopError.api((errors + ["首次升级同步未完整完成，保留旧缓存"]).joined(separator: "\n"))
         }
         let ca = channels[.cainiao]?.packages ?? []
         let carrier = (channels[.zto]?.packages ?? []) + (channels[.yto]?.packages ?? [])
@@ -282,7 +287,10 @@ final class PackageStore: ObservableObject {
             // 页面离开、系统取消及 URLSession -999 均保留旧数据，不生成提示。
             guard !Task.isCancelled, !RequestCancellation.isCancellation(error) else { return }
             if let e = error as? MtopError {
-                errorMessage = e.errorDescription
+                switch e {
+                case .sessionExpired, .noLogin: errorMessage = nil
+                default: errorMessage = e.errorDescription
+                }
             } else {
                 errorMessage = error.localizedDescription
             }

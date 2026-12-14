@@ -27,3 +27,14 @@ enum AccountSyncState: Equatable {
         return result
     }
 }
+
+// Explicit provider codes on authenticated requests, not ordinary transport errors.
+enum CarrierSessionStatus {
+    static func ztoExpired(httpStatus: Int, code: String, authenticated: Bool) -> Bool {
+        authenticated && (httpStatus == 401 || ["S208", "S209"].contains(code.uppercased()))
+    }
+
+    static func ytoExpired(httpStatus: Int, code: String, authenticated: Bool) -> Bool {
+        authenticated && (httpStatus == 401 || code == "10001")
+    }
+}

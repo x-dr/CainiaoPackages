@@ -31,7 +31,7 @@ open CainiaoPackages.xcodeproj
 
 - main 推送后运行 Swift 回归检查、Xcode 构建、IPA 打包及 SHA-256 校验，成功后自动发布到 Releases。
 - PR 仅构建与上传 Actions Artifact，不发布；手动运行 Build and release IPA and TrollStore TIPA 时，main 上可通过 publish 开关控制发布。
-- Release 标签取实际 IPA 版本、Build 号和 12 位提交 SHA（例如 `v1.24-build25-abcdef123456`），同一提交重跑不覆盖现有资产。
+- Release 标签取实际 IPA 版本（例如 `v1.35`），同一提交重跑不覆盖现有资产，版本标签冲突时拒绝覆盖。
 - Releases 附带普通 IPA、TrollStore TIPA 及各自 SHA-256 校验文件，自动生成变更记录。无需额外 PAT，发布任务使用 GITHUB_TOKEN 的 contents: write 权限。
 
 免费签名通常需要周期性续签；后台任务在不同签名方式（包括 LiveContainer）下可能不可用。不能将未签名 IPA 直接当作已签名 App 安装。
@@ -78,3 +78,5 @@ swiftc App/Models.swift App/ParcelParser.swift App/ParcelFilter.swift App/Accoun
 
 ### TrollStore（巨魔）专用安装包
 Build 40 移除桌面及锁屏小组件、共享快照和 App Group 依赖。普通 IPA 与 TIPA 继续发布。TIPA 仅签主 App，保留原 application-identifier、team identifier 和 Keychain access group，校验签名 entitlement 和 SHA-256。安装与后台刷新仍需真机验证。
+
+Build 40 / v1.35：中通 S208/S209 与 HTTP 401、圆通明确认证失效会暂停该渠道同步，首页直接提供对应平台重新登录入口，缓存保留。

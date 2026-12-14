@@ -171,13 +171,18 @@ struct AccountsView: View {
                 }
                 Spacer(minLength: 4)
                 if let state {
-                    Text(state.title)
+                    Label(state.title, systemImage: state == .expired ? "exclamationmark.circle.fill" : (state == .verified ? "checkmark.circle.fill" : "circle"))
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(statusColor(state))
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     ProgressView().accessibilityLabel("检查本机凭据")
                 }
+            }
+            if state == .expired {
+                Text("登录已失效，同步已暂停。重新登录即可恢复。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .padding(.leading, 54)
             }
             HStack(spacing: 12) {
                 Spacer(minLength: 0)
@@ -190,7 +195,7 @@ struct AccountsView: View {
                 Button(state?.hasCredentials == true ? "重新登录" : "登录", action: login)
                     .font(.subheadline.weight(.semibold))
                     .buttonStyle(.bordered)
-                    .tint(Color.accentColor)
+                    .tint(state == .expired ? Color.orange : Color.accentColor)
                     .frame(minHeight: 44)
                     .disabled(state == nil)
             }
