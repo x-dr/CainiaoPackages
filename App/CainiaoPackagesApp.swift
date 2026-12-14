@@ -18,8 +18,6 @@ struct CainiaoPackagesApp: App {
         .onChange(of: scenePhase) { phase in
             if phase == .background {
                 BackgroundRefresh.schedule()
-            } else if phase == .active {
-                Task { @MainActor in PackageStore.republishWidgetCache() }
             }
         }
     }

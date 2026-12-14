@@ -3,28 +3,20 @@ options:
   bundleIdPrefix: com.example
   deploymentTarget:
     iOS: "16.0"
-settings:
-  base:
-    CAINIAO_APP_GROUP: group.com.example.cainiaopackages
 targets:
   CainiaoPackages:
     type: application
     platform: iOS
     sources:
       - App
-      - Shared
     preBuildScripts:
       - name: Decode App Icon
         script: |
           mkdir -p "$SRCROOT/App/Assets.xcassets/AppIcon.appiconset"
           base64 -D -i "$SRCROOT/App/icon-1024.png.b64" -o "$SRCROOT/App/Assets.xcassets/AppIcon.appiconset/icon-1024.png"
-    dependencies:
-      - target: CainiaoPackagesWidget
-        embed: true
     info:
       path: App/Info.plist
       properties:
-        CainiaoAppGroup: "$(CAINIAO_APP_GROUP)"
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
@@ -36,42 +28,11 @@ targets:
           - fetch
         BGTaskSchedulerPermittedIdentifiers:
           - com.example.cainiaopackages.refresh
-    entitlements:
-      path: App/CainiaoPackages.entitlements
-      properties:
-        com.apple.security.application-groups:
-          - "$(CAINIAO_APP_GROUP)"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.cainiaopackages
-        MARKETING_VERSION: "1.31"
-        CURRENT_PROJECT_VERSION: "39"
+        MARKETING_VERSION: "1.35"
+        CURRENT_PROJECT_VERSION: "40"
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.9"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-  CainiaoPackagesWidget:
-    type: app-extension
-    platform: iOS
-    sources:
-      - Widget
-      - Shared
-      - path: App/Models.swift
-    info:
-      path: Widget/Info.plist
-      properties:
-        CainiaoAppGroup: "$(CAINIAO_APP_GROUP)"
-        NSExtension:
-          NSExtensionPointIdentifier: com.apple.widgetkit-extension
-    entitlements:
-      path: Widget/CainiaoPackagesWidget.entitlements
-      properties:
-        com.apple.security.application-groups:
-          - "$(CAINIAO_APP_GROUP)"
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.cainiaopackages.widget
-        MARKETING_VERSION: "1.31"
-        CURRENT_PROJECT_VERSION: "39"
-        TARGETED_DEVICE_FAMILY: "1"
-        SWIFT_VERSION: "5.9"
-        SKIP_INSTALL: YES

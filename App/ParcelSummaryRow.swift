@@ -113,7 +113,7 @@ struct ParcelSummaryRow: View {
                     Label("取件码", systemImage: "qrcode").font(.caption.weight(.semibold))
                     Spacer()
                     Text(parcel.pickupCode)
-                        .font(.title3.weight(.bold).monospaced())
+                        .font(.title2.weight(.bold).monospacedDigit())
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .foregroundStyle(.green)
@@ -127,7 +127,7 @@ struct ParcelSummaryRow: View {
                 Text(parcel.latest).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
     }

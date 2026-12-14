@@ -1,7 +1,6 @@
 import Foundation
 import CryptoKit
 import UserNotifications
-import WidgetKit
 
 @MainActor
 final class PackageStore: ObservableObject {
@@ -30,31 +29,45 @@ final class PackageStore: ObservableObject {
     static func saveCache(_ list: [ParcelItem]) throws {
         let data = try JSONEncoder().encode(list)
         try data.write(to: cacheURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        publishWidget(list, updatedAt: cacheDate ?? Date())
     }
 
-    @discardableResult
-    private static func publishWidget(_ list: [ParcelItem], updatedAt: Date) -> Bool {
-        let written = WidgetData.write(list, updatedAt: updatedAt)
-        WidgetCenter.shared.reloadTimelines(ofKind: WidgetData.kind)
-        return written
-    }
-
-    /// Republish an existing, decodable cache without a network request.
-    /// Do not invent an empty snapshot when the cache is missing or unreadable.
-    @discardableResult
-    static func republishWidgetCache() -> Bool {
-        guard let date = cacheDate,
-              let data = try? Data(contentsOf: cacheURL),
-              let list = try? JSONDecoder().decode([ParcelItem].self, from: data) else { return false }
-        return publishWidget(list, updatedAt: date)
-    }
-
-    private enum Channel: String, CaseIterable, Codable {
+    enum Channel: String, CaseIterable, Codable, Identifiable {
+        var id: String { rawValue }
         case cainiao, zto, yto
         var title: String {
             switch self { case .cainiao: return "菜鸟"; case .zto: return "中通"; case .yto: return "圆通" }
         }
+    }
+
+    @Published private(set) var accountStates: [Channel: AccountSyncState] = [:]
+    @Published private(set) var accountStatusLoaded = false
+    private static var accountChecks: [Channel: (identity: String, state: AccountSyncState)] = [:]
+
+    func reloadAccountStates() async {
+        let keys = await Self.identities()
+        accountStates = Dictionary(uniqueKeysWithValues: Channel.allCases.map { channel in
+            let check = Self.accountChecks[channel]
+            return (channel, AccountSyncState.resolve(identity: keys[channel],
+                checkedIdentity: check?.identity, result: check?.state))
+        })
+        accountStatusLoaded = true
+        needsLogin = keys.isEmpty
+    }
+
+    var hasAccount: Bool { accountStates.values.contains { $0.hasCredentials } }
+    var expiredChannels: [Channel] { Channel.allCases.filter { accountStates[$0] == .expired } }
+
+    func accountDidChange(_ channel: Channel) async {
+        Self.accountChecks.removeValue(forKey: channel)
+        await reloadAccountStates()
+        // The active sync has its own identity guard. Wait for it to finish
+        // before requesting the new session's snapshot.
+        while Self.syncInProgress {
+            do { try await Task.sleep(nanoseconds: 150_000_000) }
+            catch { return }
+        }
+        Self.accountChecks.removeValue(forKey: channel)
+        await refresh()
     }
 
     private struct ChannelCache: Codable {
@@ -99,7 +112,6 @@ final class PackageStore: ObservableObject {
     struct FetchResult {
         var packages: [ParcelItem]
         var errors: [String]
-        var cainiaoNeedsLogin: Bool
     }
 
     private enum Outcome {
@@ -131,6 +143,12 @@ final class PackageStore: ObservableObject {
                 if case .noLogin = e { needsLogin = true }
                 if case .sessionExpired = e { needsLogin = true }
             }
+            if let e = error as? CarrierError {
+                switch e {
+                case .notLoggedIn, .sessionExpired: needsLogin = true
+                default: break
+                }
+            }
             return .failed(channel.title + "：" + error.localizedDescription, needsLogin: needsLogin)
         }
     }
@@ -143,9 +161,15 @@ final class PackageStore: ObservableObject {
         try Task.checkCancellation()
         guard !keys.isEmpty else { throw MtopError.noLogin }
         let previous = loadChannels()
-        async let cainiao = fetch(.cainiao, enabled: keys[.cainiao] != nil)
-        async let zto = fetch(.zto, enabled: keys[.zto] != nil)
-        async let yto = fetch(.yto, enabled: keys[.yto] != nil)
+        let eligible = Set(keys.keys.filter { channel in
+            let check = accountChecks[channel]
+            return AccountSyncState.resolve(identity: keys[channel],
+                checkedIdentity: check?.identity, result: check?.state).canSync
+        })
+        guard !eligible.isEmpty else { throw MtopError.sessionExpired }
+        async let cainiao = fetch(.cainiao, enabled: eligible.contains(.cainiao))
+        async let zto = fetch(.zto, enabled: eligible.contains(.zto))
+        async let yto = fetch(.yto, enabled: eligible.contains(.yto))
         let outcomes: [(Channel, Outcome)] = try await [(.cainiao, cainiao), (.zto, zto), (.yto, yto)]
         try Task.checkCancellation()
         let current = await identities()
@@ -153,26 +177,30 @@ final class PackageStore: ObservableObject {
         guard current == keys else { throw MtopError.api("账号已变更，请重新同步") }
         var channels: [Channel: ChannelCache] = [:]
         var errors: [String] = []
-        var needsLogin = keys[.cainiao] == nil
         var succeeded = 0
         for (channel, outcome) in outcomes {
             guard let key = keys[channel] else { continue }
             switch outcome {
             case .success(let items):
+                accountChecks[channel] = (key, .verified)
                 channels[channel] = ChannelCache(identity: key, packages: items)
                 succeeded += 1
             case .failed(let message, let login):
-                errors.append(message)
-                if channel == .cainiao && login { needsLogin = true }
+                accountChecks[channel] = (key, login ? .expired : .failed)
+                if !login { errors.append(message) }
                 if let old = previous[channel], old.identity == key { channels[channel] = old }
-            case .skipped: break
+            case .skipped:
+                if let old = previous[channel], old.identity == key { channels[channel] = old }
             }
         }
-        guard succeeded > 0 else { throw MtopError.api(errors.joined(separator: "\n")) }
+        guard succeeded > 0 else {
+            if errors.isEmpty { throw MtopError.sessionExpired }
+            throw MtopError.api(errors.joined(separator: "\n"))
+        }
         // On first upgrade, the legacy merged cache has no verifiable per-channel identity.
         // If an enabled channel fails before its first new snapshot, keep the old aggregate.
         if channels.count < keys.count, previous.isEmpty, !loadCache().isEmpty {
-            throw MtopError.api(errors.joined(separator: "\n") + "\n首次升级同步未完整完成，保留旧缓存")
+            throw MtopError.api((errors + ["首次升级同步未完整完成，保留旧缓存"]).joined(separator: "\n"))
         }
         let ca = channels[.cainiao]?.packages ?? []
         let carrier = (channels[.zto]?.packages ?? []) + (channels[.yto]?.packages ?? [])
@@ -184,7 +212,7 @@ final class PackageStore: ObservableObject {
         }
         try Task.checkCancellation()
         try saveChannels(channels)
-        return FetchResult(packages: received + sent, errors: errors, cainiaoNeedsLogin: needsLogin)
+        return FetchResult(packages: received + sent, errors: errors)
     }
 
     /// 后台检查：拉最新列表，和缓存对比，新到站发通知。
@@ -230,10 +258,14 @@ final class PackageStore: ObservableObject {
     init() {
         packages = Self.loadCache()
         lastUpdated = Self.cacheDate
-        Self.republishWidgetCache()
     }
 
     func refresh() async {
+        await reloadAccountStates()
+        guard accountStates.values.contains(where: { $0.canSync }) else {
+            errorMessage = nil
+            return
+        }
         guard !isLoading, !Self.syncInProgress else { return }
         isLoading = true
         Self.syncInProgress = true
@@ -249,20 +281,21 @@ final class PackageStore: ObservableObject {
             try Self.saveCache(result.packages)
             if hadCache { Self.notify(old: old, new: result.packages) }
             packages = result.packages
-            needsLogin = result.cainiaoNeedsLogin
             errorMessage = result.errors.isEmpty ? nil : result.errors.joined(separator: "\n")
             lastUpdated = Self.cacheDate ?? Date()
         } catch {
             // 页面离开、系统取消及 URLSession -999 均保留旧数据，不生成提示。
             guard !Task.isCancelled, !RequestCancellation.isCancellation(error) else { return }
             if let e = error as? MtopError {
-                if case .noLogin = e { needsLogin = true }
-                if case .sessionExpired = e { needsLogin = true }
-                errorMessage = e.errorDescription
+                switch e {
+                case .sessionExpired, .noLogin: errorMessage = nil
+                default: errorMessage = e.errorDescription
+                }
             } else {
                 errorMessage = error.localizedDescription
             }
         }
+        await reloadAccountStates()
     }
 
 }

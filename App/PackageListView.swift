@@ -4,6 +4,7 @@ import UIKit
 struct PackageListView: View {
     @StateObject private var store = PackageStore()
     @State private var showLogin = false
+    @State private var loginChannel: PackageStore.Channel?
     @State private var search = ""
     @State private var parcelFilter = ParcelFilter()
     @State private var showFilters = false
@@ -77,6 +78,9 @@ struct PackageListView: View {
     var body: some View {
         NavigationStack {
             List {
+                if tab != .manual && !store.expiredChannels.isEmpty {
+                    expiredAccountSection
+                }
                 if let message = store.errorMessage, tab != .manual {
                     Section {
                         VStack(alignment: .leading, spacing: 8) {
@@ -97,9 +101,9 @@ struct PackageListView: View {
                         .padding(.vertical, 4)
                     }
                 }
-                if store.needsLogin && (tab.accountSource == nil || tab == .taobao) {
+                if store.accountStatusLoaded && !store.hasAccount && tab != .manual {
                     Section {
-                        Button("登录淘宝账号（菜鸟）") { showLogin = true }
+                        Button { showLogin = true } label: { Label("连接快递账号", systemImage: "person.crop.circle.badge.plus") }
                     }
                 }
                 if tab != .manual && !parcelFilter.isEmpty {
@@ -158,7 +162,15 @@ struct PackageListView: View {
                                 tab = t
                             } label: {
                                 VStack(spacing: 2) {
-                                    Text(t.rawValue).font(.subheadline.weight(.semibold))
+                                    HStack(spacing: 3) {
+                                        Text(t.rawValue).font(.subheadline.weight(.semibold))
+                                        if isExpired(t) {
+                                            Image(systemName: "exclamationmark.circle.fill")
+                                                .font(.caption2)
+                                                .foregroundStyle(.orange)
+                                                .accessibilityLabel("登录过期")
+                                        }
+                                    }
                                     Text("\(count(t))").font(.caption2.monospacedDigit())
                                 }
                                 .frame(maxWidth: .infinity)
@@ -173,6 +185,17 @@ struct PackageListView: View {
                     .padding(4)
                     .background(ParcelAppearance.muted, in: RoundedRectangle(cornerRadius: 12))
                     .padding(.horizontal, 16)
+                    if let date = store.lastUpdated {
+                        HStack(spacing: 5) {
+                            Image(systemName: "clock").accessibilityHidden(true)
+                            Text("最近同步")
+                            Text(date, style: .relative)
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 20)
+                    }
 
                     ScrollViewReader { proxy in
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -246,9 +269,9 @@ struct PackageListView: View {
                     VStack(spacing: 8) {
                         Image(systemName: "shippingbox")
                             .font(.largeTitle).foregroundStyle(.secondary)
-                        Text(store.needsLogin ? "尚未登录" : (search.isEmpty && parcelFilter.isEmpty ? "暂无包裹" : "没有匹配结果"))
+                        Text(!store.accountStatusLoaded ? "正在检查账号" : (store.needsLogin ? "尚未登录" : (search.isEmpty && parcelFilter.isEmpty ? "暂无包裹" : "没有匹配结果")))
                             .font(.headline)
-                        Text(store.errorMessage ?? (parcelFilter.isEmpty ? "下拉刷新试试" : "调整筛选条件或清除筛选"))
+                        Text(store.needsLogin ? "在账号管理中连接平台" : (parcelFilter.isEmpty ? "下拉刷新试试" : "调整筛选条件或清除筛选"))
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
                     .padding()
@@ -262,15 +285,76 @@ struct PackageListView: View {
                 }
             }
             .sheet(isPresented: $showLogin) {
-                AccountsView { Task { await store.refresh() } }
+                AccountsView(store: store)
+            }
+            .sheet(item: $loginChannel) { channel in
+                switch channel {
+                case .cainiao: LoginView { reauthenticated(channel) }
+                case .zto: ZTOLoginView { reauthenticated(channel) }
+                case .yto: YTOLoginView { reauthenticated(channel) }
+                }
             }
         }
         // This task belongs to the navigation container, not a pushed-away List.
         .task { await store.refresh() }
     }
 
+    private func reauthenticated(_ channel: PackageStore.Channel) {
+        Task { await store.accountDidChange(channel) }
+    }
+
+    private func isExpired(_ tab: Tab) -> Bool {
+        switch tab {
+        case .taobao: return store.accountStates[.cainiao] == .expired
+        case .zto: return store.accountStates[.zto] == .expired
+        case .yto: return store.accountStates[.yto] == .expired
+        default: return false
+        }
+    }
+
+    private var expiredAccountSection: some View {
+        Section {
+            ForEach(store.expiredChannels) { channel in
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(channel.title + "账号登录已过期", systemImage: "person.crop.circle.badge.exclamationmark")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    Text("已暂停此账号的同步，历史包裹仍可查看。其他账号不受影响。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button {
+                        loginChannel = channel
+                    } label: {
+                        Label("重新登录" + channel.title, systemImage: "arrow.right.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.borderless)
+                }
+                .padding(.vertical, 4)
+            }
+        }
+    }
+
     private func accountParcels(_ account: ParcelAccountSource) -> [ParcelItem] {
         filtered.filter { account.matches($0) }
+    }
+
+    private func accountEmptyTitle(_ account: ParcelAccountSource) -> String {
+        let channel: PackageStore.Channel
+        switch account {
+        case .cainiao: channel = .cainiao
+        case .zto: channel = .zto
+        case .yto: channel = .yto
+        case .unknown: return "暂无匹配包裹"
+        }
+        guard let state = store.accountStates[channel] else { return "正在检查账号" }
+        switch state {
+        case .notLoggedIn: return "尚未登录此平台"
+        case .expired: return "登录已过期，请重新登录"
+        case .saved: return "凭据待验证，请同步"
+        case .failed: return "同步失败，请重试"
+        case .verified: return "暂无匹配包裹"
+        }
     }
 
     @ViewBuilder
@@ -278,10 +362,16 @@ struct PackageListView: View {
         let items = accountParcels(account)
         let received = items.filter { $0.isSentParcel != true }
         let sent = items.filter { $0.isSentParcel == true }
-        if items.isEmpty && !store.isLoading {
+        let message = accountEmptyTitle(account)
+        if !store.isLoading && (items.isEmpty || message != "暂无匹配包裹") {
             Section {
-                Text("暂无匹配包裹")
+                Text(message)
                     .foregroundStyle(.secondary)
+                if !items.isEmpty {
+                    Text("下方为上次同步缓存，可能不是最新状态。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Button {
                     showLogin = true
                 } label: {

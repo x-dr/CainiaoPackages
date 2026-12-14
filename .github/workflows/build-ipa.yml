@@ -6,11 +6,6 @@ on:
         description: Publish IPA to Releases (main only)
         type: boolean
         default: true
-      app_group:
-        description: Optional dedicated authorized App Group (custom build, artifact only)
-        type: string
-        required: false
-        default: ""
   push:
     branches: [main]
   pull_request:
@@ -36,7 +31,7 @@ jobs:
           persist-credentials: false
       - name: Run parcel regression checks
         run: |
-          swiftc App/Models.swift App/ParcelParser.swift App/ParcelFilter.swift Shared/WidgetData.swift Tests/main.swift -o /tmp/cainiao-model-tests
+          swiftc App/Models.swift App/ParcelParser.swift App/ParcelFilter.swift App/AccountSyncState.swift Tests/main.swift -o /tmp/cainiao-model-tests
           /tmp/cainiao-model-tests
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -44,21 +39,16 @@ jobs:
         run: xcodegen generate
       - name: Build (no signing)
         shell: bash
-        env:
-          CUSTOM_APP_GROUP: ${{ inputs.app_group }}
         run: |
           set -euo pipefail
-          group="${CUSTOM_APP_GROUP:-group.com.example.cainiaopackages}"
-          [[ "$group" =~ ^group\.[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$ ]]
           xcodebuild -project CainiaoPackages.xcodeproj \
             -scheme CainiaoPackages \
             -sdk iphoneos -configuration Release \
             -derivedDataPath build \
-            CAINIAO_APP_GROUP="$group" CODE_SIGNING_ALLOWED=NO build
+            CODE_SIGNING_ALLOWED=NO build
           app=build/Build/Products/Release-iphoneos/CainiaoPackages.app
-          widget="$app/PlugIns/CainiaoPackagesWidget.appex"
-          [[ "$(/usr/libexec/PlistBuddy -c 'Print CainiaoAppGroup' "$app/Info.plist")" == "$group" ]]
-          [[ "$(/usr/libexec/PlistBuddy -c 'Print CainiaoAppGroup' "$widget/Info.plist")" == "$group" ]]
+          [[ -z "$(find "$app" -type d -name '*.appex' -print)" ]]
+          if /usr/libexec/PlistBuddy -c 'Print CainiaoAppGroup' "$app/Info.plist" >/dev/null 2>&1; then exit 1; fi
       - name: Package IPA and checksum
         id: package
         shell: bash
@@ -76,10 +66,8 @@ jobs:
           (cd dist && shasum -a 256 CainiaoPackages-unsigned.ipa > CainiaoPackages-unsigned.ipa.sha256)
           printf 'version=%s\nbuild_number=%s\n' "$version" "$build_number" >> "$GITHUB_OUTPUT"
       - name: Install ldid for TrollStore
-        if: github.event_name != 'workflow_dispatch' || inputs.app_group == ''
         run: brew install ldid-procursus
       - name: Package and verify TrollStore TIPA
-        if: github.event_name != 'workflow_dispatch' || inputs.app_group == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -97,7 +85,6 @@ jobs:
           compression-level: 0
           retention-days: 30
       - uses: actions/upload-artifact@v7
-        if: github.event_name != 'workflow_dispatch' || inputs.app_group == ''
         with:
           name: CainiaoPackages-TrollStore-tipa
           path: |
@@ -109,7 +96,7 @@ jobs:
 
   release:
     needs: build
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.app_group == ''))
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -143,10 +130,12 @@ jobs:
             echo "::error::Repository name changed during this run ($GITHUB_REPOSITORY -> $repository). Start a new workflow run on main."
             exit 1
           fi
-          tag="v${VERSION}-build${BUILD_NUMBER}-${GITHUB_SHA:0:12}"
+          tag="v${VERSION}"
           title="CainiaoPackages v${VERSION} (Build ${BUILD_NUMBER}, ${GITHUB_SHA:0:7})"
           # Existing releases are immutable from CI: re-runs never overwrite assets.
-          if gh release view "$tag" --repo "$repository" --json assets,isDraft > existing.json 2>/dev/null; then
+          if gh release view "$tag" --repo "$repository" --json assets,isDraft,tagName > existing.json 2>/dev/null; then
+            tag_sha=$(gh api "repos/$repository/commits/$tag" --jq .sha)
+            [[ "$tag_sha" == "$GITHUB_SHA" ]] || { echo "::error::Release tag $tag already refers to a different commit"; exit 1; }
             if jq -e '.isDraft == false and ([.assets[].name] | index("CainiaoPackages-unsigned.ipa") != null and index("CainiaoPackages-unsigned.ipa.sha256") != null and index("CainiaoPackages-TrollStore.tipa") != null and index("CainiaoPackages-TrollStore.tipa.sha256") != null)' existing.json >/dev/null; then
               echo "Release $tag already exists with all four assets."
               exit 0
@@ -160,6 +149,9 @@ jobs:
             echo "A newer main commit exists; skipping superseded release."
             exit 0
           fi
+          if tag_sha=$(gh api "repos/$repository/commits/$tag" --jq .sha 2>/dev/null); then
+            [[ "$tag_sha" == "$GITHUB_SHA" ]] || { echo "::error::Tag $tag already refers to another commit"; exit 1; }
+          fi
           gh release create "$tag" \
             dist/CainiaoPackages-unsigned.ipa \
             dist/CainiaoPackages-unsigned.ipa.sha256 \
@@ -169,5 +161,5 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "$title" \
             --generate-notes \
-            --notes "Unsigned IPA for compatible signing tools; TIPA with pre-signed App and Widget entitlements for TrollStore. Both include SHA-256 checksums. Device compatibility is not verified by CI." \
+            --notes "Unsigned IPA for compatible signing tools; TIPA with pre-signed App entitlements for TrollStore. Both include SHA-256 checksums. Device compatibility is not verified by CI." \
             --latest
