@@ -1,0 +1,126 @@
+import Foundation
+
+struct ParcelItem: Identifiable, Codable, Hashable {
+    var mailNo: String
+    var company: String
+    var status: String
+    var title: String
+    var station: String
+    var pickupCode: String
+    var codeHidden: Bool = false  // 接口返回 needSms：已到站但取件码不下发
+    var statusCode: String = ""   // packageStatus 原始码，如 SIGN
+    var isFriend: Bool = false    // 亲友件
+    var receiver: String = ""     // 收件人（接口下发时）
+    var imageURL: String = ""
+    var latest: String = ""       // 最新一条物流
+    var time: String = ""         // logisticsGmtModified
+    var signedDate: String = ""
+    var logoURL: String = ""      // partnerLogoUrl
+    var sourceDesc: String = ""   // pkgSourceDesc 天猫/闲鱼/末端非淘
+    var route: String = ""        // senderAddr → receiverAddr
+    var consignDate: String = ""  // 揽收时间
+    var eta: String = ""          // deliveryDate 承运商预计送达
+    var goodsNum: Int = 0
+    var stationPhone: String = "" // packageStation.mobile
+    var officeTime: String = ""   // packageStation.officeTime
+    var postmanMobile: String = "" // 快递员手机
+    var detailAddress: String = "" // featureObj.combineReceiverAddress
+    var coordinate: String = ""    // 订单关联坐标，并非物流实时位置
+    // 新字段使用 Optional，兼容已有 JSON 缓存。
+    var carrierCode: String? = nil
+    var sourceCode: String? = nil
+    var bindingRemark: String? = nil
+    var receiverPhone: String? = nil // 保留接口返回号码，不进行二次脱敏
+    var receiverRelation: String? = nil
+    var stationAddress: String? = nil
+    var stationCoordinate: String? = nil
+    var shopName: String? = nil // 店铺名或 sellerNick 原值
+    var sourceIcon: String? = nil // featureObj.iconFromSource
+    var tradeStatus: String? = nil // 订单交易状态，不等同于物流签收
+    var carrierSource: String? = nil // 数据来源渠道：菜鸟 / 中通 / 圆通 / 菜鸟+中通 等
+    var isSentParcel: Bool? = nil // true = 我寄出的包裹（中通/圆通寄件列表）
+
+    var id: String { mailNo + (isSentParcel == true ? "-sent" : "") }
+    var isArrived: Bool {
+        guard !isSigned else { return false }
+        return !pickupCode.isEmpty || codeHidden
+            || ["待取件", "待领取", "已到驿站", "已入库"].contains(status)
+    }
+    var receiverDisplay: String {
+        [receiver, bindingRemark ?? "", receiverPhone ?? ""]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+    var isSigned: Bool {
+        let code = statusCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let description = status.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 未签收、拒收、签收失败等描述不能按“包含签收”直接归类。
+        let negative = ["未签收", "待签收", "拒签", "拒收", "拒绝签收", "签收失败",
+                        "签收异常", "签收中", "未妥投", "未取件", "待取件", "待确认签收"]
+        if negative.contains(where: { description.contains($0) }) { return false }
+        if ["SIGN", "SIGNED", "DELIVERED", "FINISH", "FINISHED", "DONE", "RECEIVED"]
+            .contains(code) { return true }
+        return description == "签收" || description.contains("已签收")
+            || description.contains("本人签收") || description.contains("代签收")
+            || description.contains("签收成功") || description.contains("已取件")
+            || description.contains("妥投")
+    }
+    var statusText: String {
+        if isSigned { return "已签收" }
+        return status == statusCode ? "" : status
+    }
+}
+
+/// 手动查询成功后自动保存的包裹。
+struct ManualParcel: Identifiable, Codable, Hashable {
+    var mailNo: String
+    var company: String
+    var status: String
+    var latest: String
+    var updatedAt: Date
+    var id: String { mailNo }
+}
+
+enum ManualStore {
+    private static let key = "manualParcels"
+    static func load() -> [ManualParcel] {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let list = try? JSONDecoder().decode([ManualParcel].self, from: data)
+        else { return [] }
+        return list
+    }
+    static func save(_ list: [ManualParcel]) {
+        if let data = try? JSONEncoder().encode(list) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+    static func upsert(_ item: ManualParcel) {
+        var list = load().filter { $0.mailNo != item.mailNo }
+        list.insert(item, at: 0)
+        save(list)
+    }
+    static func remove(mailNo: String) {
+        save(load().filter { $0.mailNo != mailNo })
+    }
+}
+
+struct TraceNode: Identifiable, Hashable {
+    var time: String
+    var text: String
+    var id: String { time + text }
+}
+
+enum MtopError: LocalizedError {
+    case sessionExpired
+    case noLogin
+    case api(String)
+    case badResponse
+
+    var errorDescription: String? {
+        switch self {
+        case .sessionExpired: return "登录已过期，请重新登录淘宝账号"
+        case .noLogin: return "还没登录，请先登录淘宝账号"
+        case .api(let ret): return "接口返回：\(ret)"
+        case .badResponse: return "接口返回数据无法解析"
+        }
+    }
+}
