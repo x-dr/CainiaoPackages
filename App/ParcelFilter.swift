@@ -107,3 +107,34 @@ struct ParcelFilter: Equatable {
         }
     }
 }
+
+
+/// 包裹所属的登录渠道，与快递公司及电商来源不同。
+enum ParcelAccountSource: String, CaseIterable, Identifiable {
+    case cainiao = "菜鸟（淘宝）"
+    case zto = "中通账号"
+    case yto = "圆通账号"
+    case unknown = "未识别账号"
+
+    var id: String { rawValue }
+
+    static func sources(for parcel: ParcelItem) -> Set<ParcelAccountSource> {
+        let tokens = (parcel.carrierSource ?? "")
+            .split(separator: "+")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        var result = Set<ParcelAccountSource>()
+        for token in tokens {
+            switch token {
+            case "菜鸟": result.insert(.cainiao)
+            case "中通": result.insert(.zto)
+            case "圆通": result.insert(.yto)
+            default: break
+            }
+        }
+        return result.isEmpty ? [.unknown] : result
+    }
+
+    func matches(_ parcel: ParcelItem) -> Bool {
+        Self.sources(for: parcel).contains(self)
+    }
+}

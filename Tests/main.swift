@@ -158,3 +158,28 @@ let noTrade = ParcelParser.parse(["mailNo": "TRADE-NONE", "pkgSource": "TMALL",
     "logisticsStatus": "SIGN"])!
 precondition(ParcelFilterGroup.trade.values(for: noTrade).isEmpty)
 print("Trade channel regression checks passed (12 assertions)")
+
+
+// Account groups use the actual logged-in data sources, not carrier company or marketplace.
+var accountParcel = parcel("运输中")
+accountParcel.company = "中通快递"
+accountParcel.sourceDesc = "淘宝"
+precondition(ParcelAccountSource.sources(for: accountParcel) == [.unknown])
+accountParcel.carrierSource = "菜鸟"
+precondition(ParcelAccountSource.sources(for: accountParcel) == [.cainiao])
+accountParcel.carrierSource = "中通"
+precondition(ParcelAccountSource.sources(for: accountParcel) == [.zto])
+accountParcel.carrierSource = "圆通"
+precondition(ParcelAccountSource.sources(for: accountParcel) == [.yto])
+accountParcel.carrierSource = "菜鸟+中通"
+precondition(ParcelAccountSource.sources(for: accountParcel) == [.cainiao, .zto])
+precondition(ParcelAccountSource.cainiao.matches(accountParcel) && ParcelAccountSource.zto.matches(accountParcel))
+precondition(!ParcelAccountSource.yto.matches(accountParcel))
+accountParcel.carrierSource = " 菜鸟 + 圆通 + 中通 + 菜鸟 "
+precondition(ParcelAccountSource.sources(for: accountParcel) == [.cainiao, .zto, .yto])
+accountParcel.isSentParcel = true
+accountParcel.carrierSource = "圆通"
+precondition(ParcelAccountSource.yto.matches(accountParcel))
+accountParcel.carrierSource = ""
+precondition(ParcelAccountSource.sources(for: accountParcel) == [.unknown])
+print("Parcel account source regression checks passed (10 assertions)")

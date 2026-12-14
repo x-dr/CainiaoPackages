@@ -13,7 +13,7 @@ struct PackageListView: View {
     @State private var refreshingManual = false
 
     enum Tab: String, CaseIterable, Identifiable {
-        case all = "全部", arrived = "待取", transit = "运输", signed = "签收", friend = "亲友", sent = "寄件", manual = "手动"
+        case all = "全部", arrived = "待取", transit = "运输", signed = "签收", friend = "亲友", sent = "寄件", account = "按账号", manual = "手动"
         var id: String { rawValue }
     }
 
@@ -56,6 +56,7 @@ struct PackageListView: View {
         case .signed: return signed.count
         case .friend: return friend.count
         case .sent: return sentParcels.count
+        case .account: return Set(filtered.map(\.id)).count
         case .manual: return ManualStore.load().count
         }
     }
@@ -103,6 +104,7 @@ struct PackageListView: View {
                     } else {
                         section("我寄出的", sentParcels)
                     }
+                case .account: accountSection
                 case .manual: manualSection
                 }
             }
@@ -176,7 +178,7 @@ struct PackageListView: View {
                 }
             }
             .overlay {
-                if tab != .manual && count(tab) == 0 && !store.isLoading {
+                if tab != .manual && tab != .account && count(tab) == 0 && !store.isLoading {
                     VStack(spacing: 8) {
                         Image(systemName: "shippingbox")
                             .font(.largeTitle).foregroundStyle(.secondary)
@@ -202,13 +204,39 @@ struct PackageListView: View {
             .sheet(isPresented: $showFilters) {
                 ParcelFilterView(parcels: searchResults, draft: parcelFilter) { selection in
                     parcelFilter = selection
-                    tab = .all
+                    if tab != .account { tab = .all }
                 }
             }
             .sheet(isPresented: $showLogin) {
                 AccountsView { Task { await store.refresh() } }
             }
             .task { await store.refresh() }
+        }
+    }
+
+    @ViewBuilder
+    private var accountSection: some View {
+        Section {
+            Button {
+                showLogin = true
+            } label: {
+                Label("管理登录账号", systemImage: "person.crop.circle")
+            }
+            Text("按登录渠道分组，同一包裹由多个渠道同步时会显示在各自分组中；顶部总数按包裹去重。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        if filtered.isEmpty && !store.isLoading {
+            Section {
+                Text(store.needsLogin ? "请先登录账号" : "暂无匹配包裹")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        ForEach(ParcelAccountSource.allCases) { account in
+            let items = filtered.filter { account.matches($0) }.sorted {
+                max($0.time, $0.signedDate, $0.consignDate) > max($1.time, $1.signedDate, $1.consignDate)
+            }
+            section(account.rawValue, items)
         }
     }
 
