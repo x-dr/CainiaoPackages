@@ -32,8 +32,7 @@ actor MtopClient {
 
     // MARK: - 核心调用
 
-    func mtop(_ api: String, data: [String: Any], version: String = "1.0",
-              host: String = "h5api.m.taobao.com", pathSuffix: String = "") async throws -> [String: Any] {
+    func mtop(_ api: String, data: [String: Any]) async throws -> [String: Any] {
         let payloadData = try JSONSerialization.data(withJSONObject: data, options: [.sortedKeys])
         guard let payload = String(data: payloadData, encoding: .utf8) else {
             throw MtopError.badResponse
@@ -51,14 +50,14 @@ actor MtopClient {
             let t = String(Int64(Date().timeIntervalSince1970 * 1000))
             let sign = Insecure.MD5.hash(data: Data("\(token)&\(t)&\(appKey)&\(payload)".utf8))
                 .map { String(format: "%02x", $0) }.joined()
-            var comps = URLComponents(string: "https://\(host)/h5/\(api.lowercased())/\(version)/\(pathSuffix)")!
+            var comps = URLComponents(string: "https://h5api.m.taobao.com/h5/\(api.lowercased())/1.0/")!
             comps.queryItems = [
                 .init(name: "jsv", value: "2.7.4"),
                 .init(name: "appKey", value: appKey),
                 .init(name: "t", value: t),
                 .init(name: "sign", value: sign),
                 .init(name: "api", value: api),
-                .init(name: "v", value: version),
+                .init(name: "v", value: "1.0"),
                 .init(name: "type", value: "originaljson"),
                 .init(name: "dataType", value: "json"),
                 .init(name: "data", value: payload),
@@ -120,84 +119,6 @@ actor MtopClient {
             if entries.isEmpty { break }
         }
         return out
-    }
-
-
-    // MARK: - 驿站取件码（补 needSms）
-
-    /// 凭淘宝登录态取 pickUpToken，再查驿站待取件列表。
-    /// token 接口来自菜鸟 App（getPickUpToken.cn，无必填参数、需 session）；
-    /// getPickUpInfo 来自小程序抓包（凭 token 返回真实取件码）。
-    /// H5 cookie 能否拿到 token 未实证，失败由调用方隔离展示。
-    func stationPickupCodes() async throws -> [String: (code: String, station: String)] {
-        var token = ""
-        var lastError: Error?
-        for version in ["2.0", "1.0"] {
-            do {
-                let json = try await mtop(
-                    "mtop.cainiao.guoguouser.pickup.single.getPickUpToken.cn",
-                    data: [:], version: version)
-                if let t = findString(json, keys: ["pickUpToken", "pickupToken", "token"]),
-                   t.count >= 8 { token = t; break }
-                lastError = MtopError.api("getPickUpToken 未返回 token")
-            } catch { lastError = error }
-        }
-        guard !token.isEmpty else { throw lastError ?? MtopError.badResponse }
-
-        // 先走 h5api 同签名通道，失败再试小程序网关 acs（同 appKey/签名，无 c 参数）。
-        var info: [String: Any]?
-        do {
-            info = try await mtop("mtop.cainiao.guoguouser.pickup.single.getPickUpInfo",
-                                  data: ["pickUpToken": token])
-        } catch {
-            info = try await mtop("mtop.cainiao.guoguouser.pickup.single.getPickUpInfo",
-                                  data: ["pickUpToken": token],
-                                  host: "acs.m.guoguo-app.com", pathSuffix: "2.0/")
-        }
-        guard let info else { throw MtopError.badResponse }
-        return Self.parsePickupInfo(info)
-    }
-
-    /// 解析 getPickUpInfo 响应：data.packAgeInfo 为 JSON 字符串（也兼容数组）。
-    static func parsePickupInfo(_ json: [String: Any]) -> [String: (code: String, station: String)] {
-        let data = json["data"] as? [String: Any] ?? [:]
-        var groups: [[String: Any]] = []
-        if let raw = data["packAgeInfo"] as? String,
-           let parsed = try? JSONSerialization.jsonObject(with: Data(raw.utf8)),
-           let list = parsed as? [[String: Any]] {
-            groups = list
-        } else if let list = data["packAgeInfo"] as? [[String: Any]] {
-            groups = list
-        }
-        var out: [String: (code: String, station: String)] = [:]
-        for group in groups {
-            let station = (group["stationName"] as? String) ?? ""
-            for item in group["packageList"] as? [[String: Any]] ?? [] {
-                let mailNo = ((item["mailNo"] as? String) ?? "").uppercased()
-                let code = (item["authCode"] as? String) ?? ""
-                guard !mailNo.isEmpty, !code.isEmpty,
-                      code.lowercased() != "needsms" else { continue }
-                out[mailNo] = (code, station)
-            }
-        }
-        return out
-    }
-
-    private func findString(_ value: Any, keys: [String], depth: Int = 0) -> String? {
-        guard depth < 6 else { return nil }
-        if let dict = value as? [String: Any] {
-            for key in keys {
-                if let v = dict[key] as? String, !v.isEmpty { return v }
-            }
-            for v in dict.values {
-                if let found = findString(v, keys: keys, depth: depth + 1) { return found }
-            }
-        } else if let list = value as? [Any] {
-            for v in list {
-                if let found = findString(v, keys: keys, depth: depth + 1) { return found }
-            }
-        }
-        return nil
     }
 
     // MARK: - 身份码

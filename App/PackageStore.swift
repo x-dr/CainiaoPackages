@@ -51,23 +51,6 @@ final class PackageStore: ObservableObject {
         do {
             cainiao = try await MtopClient.shared.packages()
             succeeded += 1
-            // needSms 件补真实取件码：凭登录态取 pickUpToken 查驿站待取件。
-            if cainiao.contains(where: { $0.codeHidden }) {
-                do {
-                    let codes = try await MtopClient.shared.stationPickupCodes()
-                    for i in cainiao.indices {
-                        if let hit = codes[cainiao[i].mailNo.uppercased()] {
-                            cainiao[i].pickupCode = hit.code
-                            cainiao[i].codeHidden = false
-                            if cainiao[i].station.isEmpty { cainiao[i].station = hit.station }
-                        }
-                    }
-                } catch {
-                    try RequestCancellation.rethrowIfCancelled(error)
-                    errors.append("菜鸟取件码：" + ((error as? MtopError)?.errorDescription
-                                                 ?? error.localizedDescription))
-                }
-            }
         } catch let e as MtopError {
             try RequestCancellation.rethrowIfCancelled(e)
             if case .noLogin = e { needsLogin = true }
