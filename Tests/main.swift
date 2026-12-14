@@ -280,3 +280,19 @@ precondition(!CarrierSessionStatus.ztoExpired(httpStatus: 401, code: "S209", aut
 precondition(CarrierSessionStatus.ytoExpired(httpStatus: 200, code: "10001", authenticated: true))
 precondition(!CarrierSessionStatus.ytoExpired(httpStatus: 200, code: "10001", authenticated: false))
 print("Provider expiration regression checks passed")
+
+
+// Multi-select copy: stable selection order, deduplication across tabs, and newline output.
+var trackingSelection = TrackingNumberSelection()
+trackingSelection.add([" ZTO123456 ", "yto987654", "zto123456", "", "BAD\nLINE"])
+precondition(trackingSelection.count == 2)
+precondition(trackingSelection.clipboardText == "ZTO123456\nyto987654")
+trackingSelection.toggle("zto123456")
+precondition(trackingSelection.clipboardText == "yto987654")
+trackingSelection.add(["JD123456", "YTO987654"])
+precondition(trackingSelection.clipboardText == "yto987654\nJD123456")
+trackingSelection.remove(["jd123456"])
+precondition(trackingSelection.count == 1)
+trackingSelection.clear()
+precondition(trackingSelection.clipboardText.isEmpty)
+print("Tracking number multi-selection regression checks passed")
