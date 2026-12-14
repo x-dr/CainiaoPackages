@@ -1,4 +1,4 @@
-name: Build and release unsigned IPA
+name: Build and release IPA and TrollStore TIPA
 on:
   workflow_dispatch:
     inputs:
@@ -75,12 +75,34 @@ jobs:
           unzip -tq dist/CainiaoPackages-unsigned.ipa
           (cd dist && shasum -a 256 CainiaoPackages-unsigned.ipa > CainiaoPackages-unsigned.ipa.sha256)
           printf 'version=%s\nbuild_number=%s\n' "$version" "$build_number" >> "$GITHUB_OUTPUT"
+      - name: Install ldid for TrollStore
+        if: github.event_name != 'workflow_dispatch' || inputs.app_group == ''
+        run: brew install ldid-procursus
+      - name: Package and verify TrollStore TIPA
+        if: github.event_name != 'workflow_dispatch' || inputs.app_group == ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/package-trollstore.py \
+            build/Build/Products/Release-iphoneos/CainiaoPackages.app \
+            dist/CainiaoPackages-TrollStore.tipa
+          (cd dist && shasum -a 256 CainiaoPackages-TrollStore.tipa > CainiaoPackages-TrollStore.tipa.sha256)
       - uses: actions/upload-artifact@v7
         with:
           name: CainiaoPackages-unsigned-ipa
           path: |
             dist/CainiaoPackages-unsigned.ipa
             dist/CainiaoPackages-unsigned.ipa.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'workflow_dispatch' || inputs.app_group == ''
+        with:
+          name: CainiaoPackages-TrollStore-tipa
+          path: |
+            dist/CainiaoPackages-TrollStore.tipa
+            dist/CainiaoPackages-TrollStore.tipa.sha256
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
@@ -97,9 +119,15 @@ jobs:
         with:
           name: CainiaoPackages-unsigned-ipa
           path: dist
-      - name: Verify IPA checksum
+      - uses: actions/download-artifact@v8
+        with:
+          name: CainiaoPackages-TrollStore-tipa
+          path: dist
+      - name: Verify IPA and TIPA checksums
         working-directory: dist
-        run: sha256sum -c CainiaoPackages-unsigned.ipa.sha256
+        run: |
+          sha256sum -c CainiaoPackages-unsigned.ipa.sha256
+          sha256sum -c CainiaoPackages-TrollStore.tipa.sha256
       - name: Publish GitHub Release
         shell: bash
         env:
@@ -119,8 +147,8 @@ jobs:
           title="CainiaoPackages v${VERSION} (Build ${BUILD_NUMBER}, ${GITHUB_SHA:0:7})"
           # Existing releases are immutable from CI: re-runs never overwrite assets.
           if gh release view "$tag" --repo "$repository" --json assets,isDraft > existing.json 2>/dev/null; then
-            if jq -e '.isDraft == false and ([.assets[].name] | index("CainiaoPackages-unsigned.ipa") != null and index("CainiaoPackages-unsigned.ipa.sha256") != null)' existing.json >/dev/null; then
-              echo "Release $tag already exists with both assets."
+            if jq -e '.isDraft == false and ([.assets[].name] | index("CainiaoPackages-unsigned.ipa") != null and index("CainiaoPackages-unsigned.ipa.sha256") != null and index("CainiaoPackages-TrollStore.tipa") != null and index("CainiaoPackages-TrollStore.tipa.sha256") != null)' existing.json >/dev/null; then
+              echo "Release $tag already exists with all four assets."
               exit 0
             fi
             echo "::error::Release $tag exists but is incomplete. Inspect it before retrying."
@@ -135,9 +163,11 @@ jobs:
           gh release create "$tag" \
             dist/CainiaoPackages-unsigned.ipa \
             dist/CainiaoPackages-unsigned.ipa.sha256 \
+            dist/CainiaoPackages-TrollStore.tipa \
+            dist/CainiaoPackages-TrollStore.tipa.sha256 \
             --repo "$repository" \
             --target "$GITHUB_SHA" \
             --title "$title" \
             --generate-notes \
-            --notes "Unsigned IPA. Requires compatible signing or installation tooling. SHA-256 checksum is attached." \
+            --notes "Unsigned IPA for compatible signing tools; TIPA with pre-signed App and Widget entitlements for TrollStore. Both include SHA-256 checksums. Device compatibility is not verified by CI." \
             --latest

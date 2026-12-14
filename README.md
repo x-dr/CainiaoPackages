@@ -32,9 +32,9 @@ open CainiaoPackages.xcodeproj
 ### 自动发布
 
 - main 推送后运行 Swift 回归检查、Xcode 构建、IPA 打包及 SHA-256 校验，成功后自动发布到 Releases。
-- PR 仅构建与上传 Actions Artifact，不发布；手动运行 Build and release unsigned IPA 时，main 上可通过 publish 开关控制发布。
+- PR 仅构建与上传 Actions Artifact，不发布；手动运行 Build and release IPA and TrollStore TIPA 时，main 上可通过 publish 开关控制发布。
 - Release 标签取实际 IPA 版本、Build 号和 12 位提交 SHA（例如 `v1.24-build25-abcdef123456`），同一提交重跑不覆盖现有资产。
-- Releases 附带 `CainiaoPackages-unsigned.ipa` 与 `CainiaoPackages-unsigned.ipa.sha256`，自动生成变更记录。无需额外 PAT，发布任务使用 GITHUB_TOKEN 的 contents: write 权限。
+- Releases 附带普通 IPA、TrollStore TIPA 及各自 SHA-256 校验文件，自动生成变更记录。无需额外 PAT，发布任务使用 GITHUB_TOKEN 的 contents: write 权限。
 
 免费签名通常需要周期性续签；App Groups、Widget 和后台任务在不同签名方式（包括 LiveContainer）下可能不可用。不能将未签名 IPA 直接当作已签名 App 安装。
 
@@ -83,6 +83,12 @@ Build 37 使用 App Group 容器内原子 JSON 快照同步数据，待取件没
 
 项目默认公开构建使用原来的 App Group。自定义组必须是签名描述文件明确授权且专供该 App 与 Widget 使用的组；不要使用其他应用正在使用的共享组，因为物流快照包含运单与取件信息。
 
-在 GitHub Actions → Build and release unsigned IPA → Run workflow 填写可选 `app_group`，关闭 publish。自定义组构建仅上传 Actions artifact，不发布到 Releases（公开仓库的 Actions 与产物可能公开可见）。CI 检查两个目标 Info.plist 的组标识完全相同。实际签名仍必须对主 App 与 Widget 分别授权同一组。
+在 GitHub Actions → Build and release IPA and TrollStore TIPA → Run workflow 填写可选 `app_group`，关闭 publish。自定义组构建仅上传 Actions artifact，不发布到 Releases（公开仓库的 Actions 与产物可能公开可见）。CI 检查两个目标 Info.plist 的组标识完全相同。实际签名仍必须对主 App 与 Widget 分别授权同一组。
 
 也可以本地 XcodeGen 生成项目后用 Xcode build setting `CAINIAO_APP_GROUP` 覆盖默认值，主 App 与 Widget 同时使用此设置。自定义组不等于授予权限，重新签名后若权限不匹配仍不可用。
+
+### TrollStore（巨魔）专用安装包（Build 39 起）
+
+默认 App Group 构建自动同时生成 `CainiaoPackages-TrollStore.tipa` 与普通无签名 IPA。TIPA 复用同一 Xcode 构建产物，使用 Homebrew 的 ldid-procursus 分别签入主 App、Widget 的应用标识和同一个默认 App Group，并配置各自专用 Keychain access group。构建脚本回读校验 entitlements、检查 Widget 是否存在、验证压缩包及 SHA-256。项目使用固定的项目内签名标识，不需要真实开发者证书，不使用 LCSign 专属组，不增加无沙箱或系统级权限。自定义 app_group 构建仅生成普通 IPA artifact。
+
+在 Releases 下载 TIPA，通过系统分享菜单在已安装且兼容的 TrollStore 中打开。官方支持范围与本项目 iOS 16 最低要求的交集为 iOS 16.0–16.6.1、16.7 RC (20H18)、17.0；以 [TrollStore 官方说明](https://github.com/opa334/TrollStore) 为准。首次从其他签名方式切换时，系统可能要求重新登录或重新添加 Widget；不要为此直接删除原 App 数据。安装、App Group 实际访问、Keychain 和 Widget 注册仍需真机验证，CI 不能证明这些运行时能力。
