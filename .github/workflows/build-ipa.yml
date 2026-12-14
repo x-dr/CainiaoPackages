@@ -93,10 +93,17 @@ jobs:
           BUILD_NUMBER: ${{ needs.build.outputs.build_number }}
         run: |
           set -euo pipefail
+          # Resolve by immutable repository ID; a rename during a run can leave
+          # GITHUB_REPOSITORY and the job token tied to the old repository name.
+          repository=$(gh api "repositories/$GITHUB_REPOSITORY_ID" --jq .full_name)
+          if [[ -z "$repository" || "$repository" != "$GITHUB_REPOSITORY" ]]; then
+            echo "::error::Repository name changed during this run ($GITHUB_REPOSITORY -> $repository). Start a new workflow run on main."
+            exit 1
+          fi
           tag="v${VERSION}-build${BUILD_NUMBER}-${GITHUB_SHA:0:12}"
           title="CainiaoPackages v${VERSION} (Build ${BUILD_NUMBER}, ${GITHUB_SHA:0:7})"
           # Existing releases are immutable from CI: re-runs never overwrite assets.
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets,isDraft > existing.json 2>/dev/null; then
+          if gh release view "$tag" --repo "$repository" --json assets,isDraft > existing.json 2>/dev/null; then
             if jq -e '.isDraft == false and ([.assets[].name] | index("CainiaoPackages-unsigned.ipa") != null and index("CainiaoPackages-unsigned.ipa.sha256") != null)' existing.json >/dev/null; then
               echo "Release $tag already exists with both assets."
               exit 0
@@ -105,7 +112,7 @@ jobs:
             exit 1
           fi
           # Do not publish a superseded main commit as Latest.
-          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          main_sha=$(gh api "repos/$repository/commits/main" --jq .sha)
           if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
             echo "A newer main commit exists; skipping superseded release."
             exit 0
@@ -113,7 +120,7 @@ jobs:
           gh release create "$tag" \
             dist/CainiaoPackages-unsigned.ipa \
             dist/CainiaoPackages-unsigned.ipa.sha256 \
-            --repo "$GITHUB_REPOSITORY" \
+            --repo "$repository" \
             --target "$GITHUB_SHA" \
             --title "$title" \
             --generate-notes \
