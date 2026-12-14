@@ -44,6 +44,7 @@ struct AccountsView: View {
     @State private var ytoLoggedIn = YTOClient.isLoggedIn
     @State private var logoutTarget: Carrier?
     @State private var confirmLogout = false
+    @State private var widgetDiagnostic = WidgetData.read().diagnostic
 
     private enum Carrier {
         case zto, yto
@@ -95,6 +96,23 @@ struct AccountsView: View {
                         Text("不同平台的收件按运单号合并去重；可在首页切换淘宝、中通和圆通查看各渠道包裹。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
+                        Divider()
+                        Label("小组件同步", systemImage: "square.grid.2x2")
+                            .font(.subheadline.weight(.semibold))
+                        Text(widgetDiagnostic)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Button {
+                            let written = PackageStore.republishWidgetCache()
+                            widgetDiagnostic = WidgetData.read().diagnostic
+                            if !written && WidgetData.read().diagnostic.hasPrefix("共享数据已写入") {
+                                widgetDiagnostic = "本次重新同步失败，请刷新首页包裹"
+                            }
+                        } label: {
+                            Label("重新同步小组件", systemImage: "arrow.clockwise")
+                                .font(.footnote.weight(.medium))
+                        }
+                        .buttonStyle(.borderless)
                         Divider()
                         Label("隐私与安全", systemImage: "lock.shield")
                             .font(.subheadline.weight(.semibold))
@@ -172,6 +190,7 @@ struct AccountsView: View {
         }
         ztoLoggedIn = ZTOClient.isLoggedIn
         ytoLoggedIn = YTOClient.isLoggedIn
+        widgetDiagnostic = WidgetData.read().diagnostic
     }
 
     private func accountCard(

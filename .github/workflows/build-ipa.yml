@@ -31,7 +31,7 @@ jobs:
           persist-credentials: false
       - name: Run parcel regression checks
         run: |
-          swiftc App/Models.swift App/ParcelParser.swift App/ParcelFilter.swift Tests/main.swift -o /tmp/cainiao-model-tests
+          swiftc App/Models.swift App/ParcelParser.swift App/ParcelFilter.swift Shared/WidgetData.swift Tests/main.swift -o /tmp/cainiao-model-tests
           /tmp/cainiao-model-tests
       - name: Install XcodeGen
         run: brew install xcodegen

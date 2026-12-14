@@ -41,7 +41,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.cainiaopackages
         MARKETING_VERSION: "1.31"
-        CURRENT_PROJECT_VERSION: "36"
+        CURRENT_PROJECT_VERSION: "37"
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.9"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -66,7 +66,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.cainiaopackages.widget
         MARKETING_VERSION: "1.31"
-        CURRENT_PROJECT_VERSION: "36"
+        CURRENT_PROJECT_VERSION: "37"
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.9"
         SKIP_INSTALL: YES

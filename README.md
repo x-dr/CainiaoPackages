@@ -59,7 +59,7 @@ open CainiaoPackages.xcodeproj
 在具备 Swift 编译器的环境运行：
 
 ```bash
-swiftc App/Models.swift App/ParcelParser.swift App/ParcelFilter.swift Tests/main.swift -o /tmp/cainiao-model-tests
+swiftc App/Models.swift App/ParcelParser.swift App/ParcelFilter.swift Shared/WidgetData.swift Tests/main.swift -o /tmp/cainiao-model-tests
 /tmp/cainiao-model-tests
 ```
 
@@ -74,3 +74,7 @@ swiftc App/Models.swift App/ParcelParser.swift App/ParcelFilter.swift Tests/main
 - 首页筛选按钮打开底部面板，支持包裹类型、所属、物流状态、交易状态、快递公司、来源、收件人；同组多选取并集，不同组取交集。
 - 确定后返回全部分类；可继续使用搜索与快捷分类，重置或清除筛选不修改缓存。手动查询记录独立，不应用高级筛选。
 - 寄件、停滞及交易状态仅按明确接口值匹配，未验证的字段不从物流签收推断。交易状态限淘宝、天猫、闲鱼渠道；完成交易和退款状态码仍需真实样本验证。
+
+### 小组件待取件数量不一致
+
+Build 37 使用 App Group 容器内原子 JSON 快照同步数据，待取件没有取件码也会计数。打开 App 并刷新首页，或者进入「账号 → 小组件同步 → 重新同步小组件」。小组件会显示最后一次快照的更新时间。若显示「共享权限不可用」，检查实际安装后主 App 与 Widget 扩展的 App Groups entitlement 是否均包含同一个已授权的 group（默认项目值为 group.com.example.cainiaopackages）。无签名 IPA 本身不授予此权限；安装工具必须支持签名 App 与 Widget，并保留/正确配置 App Group。若签名工具更改 group ID，代码及双方 entitlement 必须一致。WidgetKit 时间线刷新由系统调度，不能保证即时执行。测试验证筛选及文件读写，不替代真机共享权限验证。

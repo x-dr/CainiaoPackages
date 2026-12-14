@@ -30,8 +30,24 @@ final class PackageStore: ObservableObject {
     static func saveCache(_ list: [ParcelItem]) throws {
         let data = try JSONEncoder().encode(list)
         try data.write(to: cacheURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        WidgetData.write(list)
-        WidgetCenter.shared.reloadAllTimelines()
+        publishWidget(list, updatedAt: cacheDate ?? Date())
+    }
+
+    @discardableResult
+    private static func publishWidget(_ list: [ParcelItem], updatedAt: Date) -> Bool {
+        let written = WidgetData.write(list, updatedAt: updatedAt)
+        WidgetCenter.shared.reloadTimelines(ofKind: WidgetData.kind)
+        return written
+    }
+
+    /// Republish an existing, decodable cache without a network request.
+    /// Do not invent an empty snapshot when the cache is missing or unreadable.
+    @discardableResult
+    static func republishWidgetCache() -> Bool {
+        guard let date = cacheDate,
+              let data = try? Data(contentsOf: cacheURL),
+              let list = try? JSONDecoder().decode([ParcelItem].self, from: data) else { return false }
+        return publishWidget(list, updatedAt: date)
     }
 
     private enum Channel: String, CaseIterable, Codable {
@@ -214,6 +230,7 @@ final class PackageStore: ObservableObject {
     init() {
         packages = Self.loadCache()
         lastUpdated = Self.cacheDate
+        Self.republishWidgetCache()
     }
 
     func refresh() async {
