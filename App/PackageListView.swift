@@ -12,6 +12,10 @@ struct PackageListView: View {
     @State private var manualVersion = 0
     @AppStorage("hiddenSigned") private var hiddenRaw = ""
     @State private var refreshingManual = false
+    @State private var selecting = false
+    @State private var selection = TrackingNumberSelection()
+    @State private var showCopyConfirmation = false
+    @State private var copiedCount = 0
 
     enum Tab: String, CaseIterable, Identifiable {
         case all = "全部", arrived = "待取", transit = "运输", signed = "签收", friend = "亲友", sent = "寄件", taobao = "淘宝", zto = "中通", yto = "圆通", manual = "手动"
@@ -73,6 +77,36 @@ struct PackageListView: View {
             _ = manualVersion
             return ManualStore.load().count
         }
+    }
+
+    private var visibleTrackingNumbers: [String] {
+        let items: [ParcelItem]
+        switch tab {
+        case .all: items = arrived + inTransit + signed
+        case .arrived: items = arrived
+        case .transit: items = inTransit
+        case .signed: items = signed
+        case .friend: items = friend
+        case .sent: items = sentParcels
+        case .taobao, .zto, .yto:
+            if let account = tab.accountSource {
+                let parcels = accountParcels(account)
+                let received = parcels.filter { $0.isSentParcel != true }
+                items = received.filter { $0.isArrived && !$0.isSigned }.sorted { $0.time > $1.time }
+                    + received.filter { !$0.isArrived && !$0.isSigned }.sorted { $0.time > $1.time }
+                    + received.filter { $0.isSigned }.sorted { $0.signedDate > $1.signedDate }
+                    + parcels.filter { $0.isSentParcel == true }.sorted { max($0.time, $0.consignDate) > max($1.time, $1.consignDate) }
+            } else { items = [] }
+        case .manual:
+            _ = manualVersion
+            return ManualStore.load().map(\.mailNo).filter(TrackingNumberSelection.isSelectable)
+        }
+        return items.map(\.mailNo).filter(TrackingNumberSelection.isSelectable)
+    }
+
+    private var allVisibleSelected: Bool {
+        let numbers = visibleTrackingNumbers
+        return !numbers.isEmpty && numbers.allSatisfy { selection.contains($0) }
     }
 
     var body: some View {
@@ -230,7 +264,20 @@ struct PackageListView: View {
             }
             .searchable(text: $search, prompt: "运单号 / 商品 / 店铺 / 收件人")
             .refreshable { await store.refresh() }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if selecting { selectionBar }
+            }
             .toolbar {
+                if selecting {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("取消") { endSelection() }
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(allVisibleSelected ? "取消全选" : "全选") { toggleVisibleSelection() }
+                            .disabled(visibleTrackingNumbers.isEmpty)
+                            .accessibilityHint("仅影响当前分类和筛选结果")
+                    }
+                } else {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
                         showLogin = true
@@ -256,6 +303,14 @@ struct PackageListView: View {
                     .disabled(tab == .manual)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        selecting = true
+                    } label: {
+                        Image(systemName: "checkmark.circle")
+                    }
+                    .accessibilityLabel("多选运单号")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
                     NavigationLink {
                         QueryView(onSaved: { manualVersion += 1 })
                     } label: {
@@ -271,6 +326,12 @@ struct PackageListView: View {
                         }
                     }
                 }
+                }
+            }
+            .alert("已复制 \(copiedCount) 个运单号", isPresented: $showCopyConfirmation) {
+                Button("确定", role: .cancel) {}
+            } message: {
+                Text("每行一个运单号，可直接粘贴到其他应用。")
             }
             .overlay {
                 if tab != .manual && tab.accountSource == nil && count(tab) == 0 && !store.isLoading && store.errorMessage == nil {
@@ -305,6 +366,76 @@ struct PackageListView: View {
         }
         // This task belongs to the navigation container, not a pushed-away List.
         .task { await store.refresh() }
+    }
+
+    private var selectionBar: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("已选 \(selection.count) 个").font(.subheadline.weight(.semibold))
+                Button("清空") { selection.clear() }
+                    .font(.caption)
+                    .disabled(selection.count == 0)
+            }
+            Spacer(minLength: 4)
+            Button {
+                copySelection()
+            } label: {
+                Label("复制运单号", systemImage: "doc.on.doc")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(minHeight: 32)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(selection.count == 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(.bar)
+    }
+
+    private func toggleVisibleSelection() {
+        let numbers = visibleTrackingNumbers
+        if allVisibleSelected {
+            selection.remove(numbers)
+        } else {
+            selection.add(numbers)
+        }
+    }
+
+    private func endSelection() {
+        selection.clear()
+        selecting = false
+    }
+
+    private func copySelection() {
+        guard selection.count > 0 else { return }
+        UIPasteboard.general.string = selection.clipboardText
+        copiedCount = selection.count
+        endSelection()
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        showCopyConfirmation = true
+    }
+
+    private func selectionRow<Content: View>(_ mailNo: String, @ViewBuilder content: () -> Content) -> some View {
+        let checked = selection.contains(mailNo)
+        return Button {
+            selection.toggle(mailNo)
+            UISelectionFeedbackGenerator().selectionChanged()
+        } label: {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                    .font(.title2)
+                    .foregroundStyle(checked ? Color.accentColor : Color.secondary)
+                    .accessibilityHidden(true)
+                content()
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!TrackingNumberSelection.isSelectable(mailNo))
+        .accessibilityAddTraits(checked ? .isSelected : [])
+        .accessibilityHint(checked ? "取消选择运单号" : "选择运单号")
     }
 
     private func reauthenticated(_ channel: PackageStore.Channel) {
@@ -406,44 +537,56 @@ struct PackageListView: View {
                 }
                 .disabled(refreshingManual)
                 ForEach(items) { item in
-                    NavigationLink {
-                        QueryView(initialMailNo: item.mailNo, onSaved: { manualVersion += 1 })
-                    } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(item.mailNo).font(.headline).monospaced()
-                                Spacer()
-                                if !item.status.isEmpty {
-                                    Text(item.status).font(.subheadline.bold())
-                                        .foregroundStyle(.blue)
-                                }
-                            }
-                            HStack(spacing: 6) {
-                                if !item.company.isEmpty { Text(item.company) }
-                                Text(item.updatedAt, style: .relative)
-                            }
-                            .font(.caption).foregroundStyle(.secondary)
-                            if !item.latest.isEmpty {
-                                Text(item.latest).font(.caption)
-                                    .foregroundStyle(.secondary).lineLimit(2)
-                            }
+                    if selecting {
+                        selectionRow(item.mailNo) { manualRow(item) }
+                    } else {
+                        NavigationLink {
+                            QueryView(initialMailNo: item.mailNo, onSaved: { manualVersion += 1 })
+                        } label: {
+                            manualRow(item)
                         }
-                        .padding(.vertical, 2)
-                    }
-                    .contextMenu {
-                        ParcelCopyButton(title: "复制运单号", value: item.mailNo)
-                        ParcelCopyButton(title: "复制快递公司", value: item.company)
-                        ParcelCopyButton(title: "复制物流信息", value: item.latest)
-                    }
-                    .swipeActions {
-                        Button("删除", role: .destructive) {
-                            ManualStore.remove(mailNo: item.mailNo)
-                            manualVersion += 1
+                        .contextMenu {
+                            Button {
+                                selecting = true
+                                selection.add([item.mailNo])
+                            } label: {
+                                Label("多选运单号", systemImage: "checkmark.circle")
+                            }
+                            ParcelCopyButton(title: "复制运单号", value: item.mailNo)
+                            ParcelCopyButton(title: "复制快递公司", value: item.company)
+                            ParcelCopyButton(title: "复制物流信息", value: item.latest)
+                        }
+                        .swipeActions {
+                            Button("删除", role: .destructive) {
+                                ManualStore.remove(mailNo: item.mailNo)
+                                manualVersion += 1
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    private func manualRow(_ item: ManualParcel) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(item.mailNo).font(.headline).monospaced()
+                Spacer()
+                if !item.status.isEmpty {
+                    Text(item.status).font(.subheadline.bold()).foregroundStyle(.blue)
+                }
+            }
+            HStack(spacing: 6) {
+                if !item.company.isEmpty { Text(item.company) }
+                Text(item.updatedAt, style: .relative)
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            if !item.latest.isEmpty {
+                Text(item.latest).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+        }
+        .padding(.vertical, 2)
     }
 
     private func refreshManual(_ items: [ManualParcel]) async {
@@ -471,8 +614,17 @@ struct PackageListView: View {
         if !items.isEmpty {
             Section("\(title)（\(items.count)）") {
                 ForEach(items) { pkg in
+                    if selecting {
+                        selectionRow(pkg.mailNo) { ParcelSummaryRow(parcel: pkg) }
+                    } else {
                     NavigationLink(value: pkg) { ParcelSummaryRow(parcel: pkg) }
                         .contextMenu {
+                            Button {
+                                selecting = true
+                                selection.add([pkg.mailNo])
+                            } label: {
+                                Label("多选运单号", systemImage: "checkmark.circle")
+                            }
                             ParcelCopyMenu(parcel: pkg)
                             if pkg.isSigned {
                                 Button {
@@ -480,6 +632,7 @@ struct PackageListView: View {
                                 } label: { Label("归档隐藏", systemImage: "archivebox") }
                             }
                         }
+                    }
                 }
             }
         }

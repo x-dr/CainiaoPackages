@@ -186,3 +186,55 @@ enum ReadPagination {
         return rawCount >= pageSize
     }
 }
+
+
+/// Ordered, session-local selection shared across package channels and manual records.
+struct TrackingNumberSelection {
+    private(set) var numbers: [String] = []
+
+    private static func cleaned(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func key(_ value: String) -> String {
+        cleaned(value).uppercased()
+    }
+
+    static func isSelectable(_ value: String) -> Bool {
+        let number = cleaned(value)
+        return !number.isEmpty && number.rangeOfCharacter(from: .newlines) == nil
+    }
+
+    var count: Int { numbers.count }
+    var clipboardText: String { numbers.joined(separator: "\n") }
+
+    func contains(_ value: String) -> Bool {
+        let key = Self.key(value)
+        return numbers.contains { Self.key($0) == key }
+    }
+
+    mutating func toggle(_ value: String) {
+        guard Self.isSelectable(value) else { return }
+        if contains(value) {
+            remove([value])
+        } else {
+            numbers.append(Self.cleaned(value))
+        }
+    }
+
+    mutating func add(_ values: [String]) {
+        var seen = Set(numbers.map { Self.key($0) })
+        for value in values where Self.isSelectable(value) {
+            if seen.insert(Self.key(value)).inserted {
+                numbers.append(Self.cleaned(value))
+            }
+        }
+    }
+
+    mutating func remove(_ values: [String]) {
+        let keys = Set(values.map { Self.key($0) })
+        numbers.removeAll { keys.contains(Self.key($0)) }
+    }
+
+    mutating func clear() { numbers.removeAll() }
+}

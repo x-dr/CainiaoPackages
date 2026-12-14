@@ -80,3 +80,6 @@ swiftc App/Models.swift App/ParcelParser.swift App/ParcelFilter.swift App/Accoun
 Build 40 移除桌面及锁屏小组件、共享快照和 App Group 依赖。普通 IPA 与 TIPA 继续发布。TIPA 仅签主 App，保留原 application-identifier、team identifier 和 Keychain access group，校验签名 entitlement 和 SHA-256。安装与后台刷新仍需真机验证。
 
 Build 40 / v1.35：中通 S208/S209 与 HTTP 401、圆通明确认证失效会暂停该渠道同步，首页直接提供对应平台重新登录入口，缓存保留。
+
+### 批量复制运单号
+首页工具栏多选按钮或长按包裹进入多选，可跨渠道、分类及手动查询累积勾选；全选仅当前列表（含搜索与筛选条件），取消全选不会清除其他分类的选择。复制按勾选顺序去重，每行一个运单号，不包含其他字段。
