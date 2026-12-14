@@ -258,29 +258,12 @@ precondition(!ReadPagination.hasMore(page: 1, rawCount: 2, pageSize: 50, accumul
 print("Read request and pagination regression checks passed")
 
 
-// Widget regression: a ready parcel without a pickup code still counts;
-// signed and outgoing parcels never appear, and missing data isn't zero.
-var widgetReady = parcel("待取件")
-widgetReady.mailNo = "TEST-WIDGET-READY"
-widgetReady.company = "测试快递"
-var widgetSigned = parcel("已签收", pickup: "STALE")
-widgetSigned.mailNo = "TEST-WIDGET-SIGNED"
-var widgetSent = parcel("待取件")
-widgetSent.mailNo = "TEST-WIDGET-SENT"
-widgetSent.isSentParcel = true
-let widgetSnapshot = WidgetData.snapshot([widgetReady, widgetReady, widgetSigned, widgetSent], updatedAt: Date(timeIntervalSince1970: 100))
-precondition(widgetSnapshot.parcels.count == 1)
-precondition(widgetSnapshot.parcels.first?.pickupCode == "")
-precondition(widgetSnapshot.parcels.first?.company == "测试快递")
-let widgetTestDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-try FileManager.default.createDirectory(at: widgetTestDir, withIntermediateDirectories: true)
-let widgetTestFile = widgetTestDir.appendingPathComponent("snapshot.json")
-if case .notSynced = WidgetData.read(from: widgetTestFile) {} else { preconditionFailure("Missing snapshot must not be zero") }
-try WidgetData.save(widgetSnapshot, to: widgetTestFile)
-if case .ready(let stored) = WidgetData.read(from: widgetTestFile) { precondition(stored == widgetSnapshot) } else { preconditionFailure("Widget snapshot must round-trip") }
-try WidgetData.save(WidgetData.snapshot([], updatedAt: Date(timeIntervalSince1970: 200)), to: widgetTestFile)
-if case .ready(let stored) = WidgetData.read(from: widgetTestFile) { precondition(stored.parcels.isEmpty) } else { preconditionFailure("A real zero snapshot must be valid") }
-try Data("invalid".utf8).write(to: widgetTestFile)
-if case .unreadable = WidgetData.read(from: widgetTestFile) {} else { preconditionFailure("Corrupt data must not be zero") }
-try FileManager.default.removeItem(at: widgetTestDir)
-print("Widget snapshot regression checks passed")
+// Account status must not confuse credentials with verified remote access.
+precondition(AccountSyncState.resolve(identity: nil, checkedIdentity: "old", result: .verified) == .notLoggedIn)
+precondition(AccountSyncState.resolve(identity: "new", checkedIdentity: "old", result: .verified) == .saved)
+precondition(AccountSyncState.resolve(identity: "same", checkedIdentity: "same", result: .verified) == .verified)
+precondition(AccountSyncState.resolve(identity: "same", checkedIdentity: "same", result: .expired) == .expired)
+precondition(AccountSyncState.resolve(identity: "same", checkedIdentity: "same", result: .failed) == .failed)
+precondition(!AccountSyncState.notLoggedIn.hasCredentials)
+precondition(AccountSyncState.expired.hasCredentials)
+print("Account status regression checks passed")

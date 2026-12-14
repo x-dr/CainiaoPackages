@@ -97,9 +97,9 @@ struct PackageListView: View {
                         .padding(.vertical, 4)
                     }
                 }
-                if store.needsLogin && (tab.accountSource == nil || tab == .taobao) {
+                if store.accountStatusLoaded && !store.hasAccount && tab != .manual {
                     Section {
-                        Button("登录淘宝账号（菜鸟）") { showLogin = true }
+                        Button { showLogin = true } label: { Label("连接快递账号", systemImage: "person.crop.circle.badge.plus") }
                     }
                 }
                 if tab != .manual && !parcelFilter.isEmpty {
@@ -173,6 +173,17 @@ struct PackageListView: View {
                     .padding(4)
                     .background(ParcelAppearance.muted, in: RoundedRectangle(cornerRadius: 12))
                     .padding(.horizontal, 16)
+                    if let date = store.lastUpdated {
+                        HStack(spacing: 5) {
+                            Image(systemName: "clock").accessibilityHidden(true)
+                            Text("最近同步")
+                            Text(date, style: .relative)
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 20)
+                    }
 
                     ScrollViewReader { proxy in
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -262,7 +273,7 @@ struct PackageListView: View {
                 }
             }
             .sheet(isPresented: $showLogin) {
-                AccountsView { Task { await store.refresh() } }
+                AccountsView(store: store)
             }
         }
         // This task belongs to the navigation container, not a pushed-away List.
@@ -273,6 +284,23 @@ struct PackageListView: View {
         filtered.filter { account.matches($0) }
     }
 
+    private func accountEmptyTitle(_ account: ParcelAccountSource) -> String {
+        let channel: PackageStore.Channel
+        switch account {
+        case .cainiao: channel = .cainiao
+        case .zto: channel = .zto
+        case .yto: channel = .yto
+        }
+        guard let state = store.accountStates[channel] else { return "正在检查账号" }
+        switch state {
+        case .notLoggedIn: return "尚未登录此平台"
+        case .expired: return "登录已过期，请重新登录"
+        case .saved: return "凭据待验证，请同步"
+        case .failed: return "同步失败，请重试"
+        case .verified: return "暂无匹配包裹"
+        }
+    }
+
     @ViewBuilder
     private func accountSection(_ account: ParcelAccountSource) -> some View {
         let items = accountParcels(account)
@@ -280,7 +308,7 @@ struct PackageListView: View {
         let sent = items.filter { $0.isSentParcel == true }
         if items.isEmpty && !store.isLoading {
             Section {
-                Text("暂无匹配包裹")
+                Text(accountEmptyTitle(account))
                     .foregroundStyle(.secondary)
                 Button {
                     showLogin = true

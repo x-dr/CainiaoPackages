@@ -7,12 +7,14 @@ import Security
 
 enum CarrierError: LocalizedError {
     case notLoggedIn(String)
+    case sessionExpired(String)
     case api(String)
     case badResponse(String)
 
     var errorDescription: String? {
         switch self {
         case .notLoggedIn(let name): return "\(name)还没登录，请在「账号」里登录"
+        case .sessionExpired(let name): return "\(name)登录已过期，请重新登录"
         case .api(let msg): return msg
         case .badResponse(let name): return "\(name)接口返回数据无法解析"
         }
@@ -145,16 +147,18 @@ actor ZTOClient {
         let (data, resp) = try await readTransport(req, session: session, retry: ["/Order_GetReceiveList", "/Order_GetList", "/ec/order/queryRecieveOrderListByDc", "/ec/order/orderList"].contains(path))
         try Task.checkCancellation()
         guard let http = resp as? HTTPURLResponse else { throw CarrierError.badResponse("中通") }
+        if withToken && http.statusCode == 401 { throw CarrierError.sessionExpired("中通") }
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw CarrierError.api("中通\(path) HTTP \(http.statusCode)："
                 + (String(data: data.prefix(200), encoding: .utf8) ?? ""))
         }
+        if withToken && CarrierJSON.str(json, "statusCode", "code") == "S208" { throw CarrierError.sessionExpired("中通") }
         let status = json["status"] as? Bool ?? true
         if !status || http.statusCode != 200 {
             let code = CarrierJSON.str(json, "statusCode", "code")
             let message = CarrierJSON.str(json, "message", "msg")
             if code == "S208" || http.statusCode == 401 {
-                throw CarrierError.api("中通登录已过期（\(code) \(message)），请重新登录")
+                throw CarrierError.sessionExpired("中通")
             }
             throw CarrierError.api("中通\(path) 返回 \(code) \(message)（HTTP \(http.statusCode)）")
         }
@@ -349,6 +353,7 @@ actor YTOClient {
         let (data, resp) = try await readTransport(req, session: session, retry: ["/Order_GetReceiveList", "/Order_GetList", "/ec/order/queryRecieveOrderListByDc", "/ec/order/orderList"].contains(path))
         try Task.checkCancellation()
         guard let http = resp as? HTTPURLResponse else { throw CarrierError.badResponse("圆通") }
+        if withToken && http.statusCode == 401 { throw CarrierError.sessionExpired("圆通") }
         guard let json = try? JSONSerialization.jsonObject(with: data) else {
             throw CarrierError.badResponse("圆通")
         }
@@ -361,7 +366,7 @@ actor YTOClient {
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             }
             if code == "10001" || http.statusCode == 401 {
-                throw CarrierError.api("圆通登录已过期（\(code) \(message)），请重新登录")
+                throw CarrierError.sessionExpired("圆通")
             }
             throw CarrierError.api("圆通\(path) 返回 \(code) \(message)（HTTP \(http.statusCode)）")
         }
@@ -371,7 +376,7 @@ actor YTOClient {
             if !okCodes.contains(code) {
                 let message = CarrierJSON.str(dict, "message", "msg")
                 if code == "10001" {
-                    throw CarrierError.api("圆通登录已过期（\(code) \(message)），请重新登录")
+                    throw CarrierError.sessionExpired("圆通")
                 }
                 throw CarrierError.api("圆通\(path) 返回 \(code) \(message)")
             }

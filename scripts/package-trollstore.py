@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package the project's own App and Widget for TrollStore with minimal entitlements."""
+"""Package the project's own App for TrollStore with minimal entitlements."""
 import pathlib
 import plistlib
 import shutil
@@ -7,10 +7,8 @@ import subprocess
 import sys
 import tempfile
 
-GROUP = "group.com.example.cainiaopackages"
 TEAM = "CAINIAO001"  # Stable project-local signing prefix, not an Apple-issued team.
 APP_ID = "com.example.cainiaopackages"
-WIDGET_ID = APP_ID + ".widget"
 
 
 def read_plist(path):
@@ -20,8 +18,8 @@ def read_plist(path):
 
 def sign(bundle, expected_id, work):
     info = read_plist(bundle / "Info.plist")
-    if info.get("CFBundleIdentifier") != expected_id or info.get("CainiaoAppGroup") != GROUP:
-        raise RuntimeError("Unexpected bundle identifier or App Group: " + str(bundle))
+    if info.get("CFBundleIdentifier") != expected_id:
+        raise RuntimeError("Unexpected bundle identifier: " + str(bundle))
     executable = bundle / info["CFBundleExecutable"]
     if not executable.is_file():
         raise RuntimeError("Missing executable: " + str(executable))
@@ -29,7 +27,6 @@ def sign(bundle, expected_id, work):
     entitlements = {
         "application-identifier": identity,
         "com.apple.developer.team-identifier": TEAM,
-        "com.apple.security.application-groups": [GROUP],
         "keychain-access-groups": [identity],
     }
     path = work / (expected_id + ".plist")
@@ -53,17 +50,13 @@ def main():
         payload.mkdir()
         app = payload / source.name
         shutil.copytree(source, app, symlinks=True)
-        widget = app / "PlugIns" / "CainiaoPackagesWidget.appex"
-        if not widget.is_dir():
-            raise RuntimeError("Widget extension is missing")
-        # The current project has only these two executable targets.
+        # The current project has only the main application target.
         # Fail closed if another embedded code bundle is introduced.
         for item in app.rglob("*"):
-            if item.is_dir() and item.suffix in (".appex", ".app", ".framework", ".xpc") and item != widget:
+            if item.is_dir() and item.suffix in (".appex", ".app", ".framework", ".xpc"):
                 raise RuntimeError("Unexpected embedded code bundle: " + str(item))
             if item.is_file() and item.suffix == ".dylib":
                 raise RuntimeError("Unexpected embedded dynamic library: " + str(item))
-        sign(widget, WIDGET_ID, work)
         sign(app, APP_ID, work)
         if output.exists():
             output.unlink()
@@ -72,7 +65,7 @@ def main():
         # Verify the actual packaged binaries, not only the staging directory.
         verify = work / "verify"
         subprocess.run(["unzip", "-q", str(output), "-d", str(verify)], check=True)
-        for bundle in (app, widget):
+        for bundle in (app,):
             original = bundle / read_plist(bundle / "Info.plist")["CFBundleExecutable"]
             packaged = verify / original.relative_to(work)
             if original.read_bytes() != packaged.read_bytes():
