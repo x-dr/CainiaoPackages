@@ -1,107 +1,224 @@
 import SwiftUI
 import UIKit
 
+enum ParcelAppearance {
+    static let canvas = Color(uiColor: .systemGroupedBackground)
+    static let card = Color(uiColor: .secondarySystemGroupedBackground)
+    static let muted = Color(uiColor: .tertiarySystemFill)
+
+    static func statusColor(_ parcel: ParcelItem) -> Color {
+        parcel.isSigned ? .secondary : (parcel.isArrived ? .green : .accentColor)
+    }
+    static func statusTitle(_ parcel: ParcelItem) -> String {
+        if parcel.isSigned { return "已签收" }
+        if parcel.isArrived { return "待取件" }
+        return parcel.statusText.isEmpty ? "运输中" : parcel.statusText
+    }
+    static func statusIcon(_ parcel: ParcelItem) -> String {
+        parcel.isSigned ? "checkmark.circle.fill" : (parcel.isArrived ? "shippingbox.fill" : "shippingbox")
+    }
+}
+
+struct ParcelThumbnail: View {
+    let parcel: ParcelItem
+    var size: CGFloat = 54
+
+    var body: some View {
+        let url = parcel.imageURL.isEmpty ? parcel.logoURL : parcel.imageURL
+        AsyncImage(url: URL(string: url)) { phase in
+            if let image = phase.image {
+                image.resizable().scaledToFit()
+            } else {
+                Image(systemName: "shippingbox")
+                    .font(.title3.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: size, height: size)
+        .background(ParcelAppearance.muted, in: RoundedRectangle(cornerRadius: 12))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .accessibilityHidden(true)
+    }
+}
+
+struct ParcelBadge: View {
+    let title: String
+    let color: Color
+    var symbol: String? = nil
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if let symbol { Image(systemName: symbol).imageScale(.small) }
+            Text(title)
+        }
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(color)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(color.opacity(0.12), in: Capsule())
+    }
+}
+
 struct ParcelSummaryRow: View {
     let parcel: ParcelItem
 
-    private var statusColor: Color {
-        parcel.isSigned ? .secondary : (parcel.isArrived ? .green : .blue)
+    private var title: String {
+        parcel.title.isEmpty ? (parcel.company.isEmpty ? "快递包裹" : parcel.company + "包裹") : parcel.title
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 7) {
-                Text(parcel.statusText.isEmpty ? (parcel.isArrived ? "待取件" : "运输中") : parcel.statusText)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(statusColor)
-                Spacer(minLength: 4)
-                if parcel.isFriend { badge("亲友件", color: .purple) }
-                if !parcel.sourceDesc.isEmpty {
-                    badge(parcel.sourceDesc == "末端非淘包裹" ? "非淘包裹" : parcel.sourceDesc, color: .blue)
+        VStack(alignment: .leading, spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 5) {
+                    status
+                    Spacer(minLength: 8)
+                    HStack(spacing: 4) { tagContents }.fixedSize()
                 }
-                if let source = parcel.carrierSource, source.contains("+") {
-                    badge(source, color: .teal)
-                }
-                if parcel.isSentParcel == true {
-                    badge("寄件", color: .orange)
+                VStack(alignment: .leading, spacing: 5) {
+                    status
+                    HStack(spacing: 4) { tagContents }
                 }
             }
             HStack(alignment: .top, spacing: 10) {
-                let thumb = parcel.imageURL.isEmpty ? parcel.logoURL : parcel.imageURL
-                AsyncImage(url: URL(string: thumb)) { phase in
-                    if let image = phase.image {
-                        image.resizable().scaledToFit()
-                    } else {
-                        Image(systemName: "shippingbox").foregroundStyle(.secondary)
-                    }
-                }
-                .frame(width: 52, height: 52)
-                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .accessibilityHidden(true)
+                ParcelThumbnail(parcel: parcel)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(parcel.title.isEmpty ? (parcel.company.isEmpty ? "快递包裹" : parcel.company + "包裹") : parcel.title)
-                        .font(.headline).foregroundStyle(.primary)
-                        .lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                    if let sender = parcel.senderName, !sender.isEmpty {
-                        Label("寄件方："+sender, systemImage: "shippingbox")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                    }
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                     if let shop = parcel.shopName, !shop.isEmpty {
-                        Label(shop, systemImage: "storefront")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        metadata(shop, icon: "storefront")
                     }
+                    if let sender = parcel.senderName, !sender.isEmpty {
+                        metadata("寄件方："+sender, icon: "person")
+                    }
+                    Text([parcel.company, parcel.mailNo].filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
             }
-            if !parcel.company.isEmpty {
-                Text(parcel.company).font(.caption).foregroundStyle(.secondary)
-            }
-            Text(parcel.mailNo).font(.subheadline.monospaced()).foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-            if !parcel.receiverDisplay.isEmpty {
-                Label(parcel.receiverDisplay, systemImage: "person")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if !parcel.station.isEmpty {
-                Label(parcel.station, systemImage: "mappin.and.ellipse")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if !parcel.route.isEmpty {
-                Text(parcel.route).font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            if !parcel.receiverDisplay.isEmpty { metadata(parcel.receiverDisplay, icon: "person.crop.circle") }
+            if !parcel.station.isEmpty { metadata(parcel.station, icon: "mappin.and.ellipse") }
+            if !parcel.route.isEmpty { metadata(parcel.route, icon: "arrow.left.arrow.right") }
             if parcel.isSigned, !parcel.signedDate.isEmpty {
-                Text("签收 · " + String(parcel.signedDate.prefix(16)))
-                    .font(.caption).foregroundStyle(.secondary)
+                metadata("签收 · " + String(parcel.signedDate.prefix(16)), icon: "clock")
             } else if !parcel.time.isEmpty {
-                Text("更新 · " + String(parcel.time.prefix(16)))
-                    .font(.caption).foregroundStyle(.secondary)
+                metadata("更新 · " + String(parcel.time.prefix(16)), icon: "clock")
             }
             if !parcel.isSigned, !parcel.pickupCode.isEmpty {
-                Text("取件码  " + parcel.pickupCode)
-                    .font(.title3.bold().monospaced()).foregroundStyle(.green)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Label("取件码", systemImage: "qrcode").font(.caption.weight(.semibold))
+                    Spacer()
+                    Text(parcel.pickupCode)
+                        .font(.title3.weight(.bold).monospaced())
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundStyle(.green)
+                .padding(10)
+                .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
             } else if !parcel.isSigned, parcel.codeHidden {
-                Text("取件码见短信 / 菜鸟 App").font(.subheadline).foregroundStyle(.orange)
+                Label("取件码见短信 / 菜鸟 App", systemImage: "info.circle")
+                    .font(.caption).foregroundStyle(.orange)
             }
             if !parcel.latest.isEmpty && !parcel.isSigned {
                 Text(parcel.latest).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
         }
-        .padding(.vertical, 5)
+        .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
     }
 
-    private func badge(_ label: String, color: Color) -> some View {
-        Text(label).font(.caption.weight(.medium)).foregroundStyle(color)
-            .padding(.horizontal, 7).padding(.vertical, 3)
-            .background(color.opacity(0.12), in: Capsule())
-            .fixedSize(horizontal: false, vertical: true)
+    private var status: some View {
+        Label(ParcelAppearance.statusTitle(parcel), systemImage: ParcelAppearance.statusIcon(parcel))
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(ParcelAppearance.statusColor(parcel))
+    }
+
+    @ViewBuilder
+    private var tagContents: some View {
+        if parcel.isFriend { ParcelBadge(title: "亲友件", color: .purple) }
+        if !parcel.sourceDesc.isEmpty {
+            ParcelBadge(title: parcel.sourceDesc == "末端非淘包裹" ? "非淘包裹" : parcel.sourceDesc, color: .accentColor)
+        }
+        if let source = parcel.carrierSource, source.contains("+") {
+            ParcelBadge(title: source, color: .teal)
+        }
+        if parcel.isSentParcel == true { ParcelBadge(title: "寄件", color: .orange) }
+    }
+
+    private func metadata(_ text: String, icon: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Image(systemName: icon).frame(width: 16).accessibilityHidden(true)
+            Text(text).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+}
+
+struct ParcelTraceRow: View {
+    let node: TraceNode
+    let isFirst: Bool
+    let isLast: Bool
+    @State private var expanded = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            ZStack(alignment: .top) {
+                if !isLast {
+                    Rectangle().fill(Color.secondary.opacity(0.23))
+                        .frame(width: 2)
+                        .padding(.top, 18)
+                }
+                ZStack {
+                    Circle().fill(isFirst ? Color.accentColor.opacity(0.16) : ParcelAppearance.muted)
+                        .frame(width: 22, height: 22)
+                    Circle().fill(isFirst ? Color.accentColor : Color.secondary)
+                        .frame(width: 8, height: 8)
+                }
+            }
+            .frame(width: 22)
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 5) {
+                if isFirst {
+                    Text("最新动态").font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+                if !node.time.isEmpty {
+                    Text(node.time)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Text(node.text)
+                    .font(.subheadline)
+                    .foregroundStyle(isFirst ? Color.primary : Color.secondary)
+                    .lineSpacing(3)
+                    .lineLimit(expanded ? nil : (isFirst ? 5 : 3))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                if node.text.count > 24 || node.text.contains("\n") {
+                    Button {
+                        expanded.toggle()
+                    } label: {
+                        Label(expanded ? "收起" : "展开全文", systemImage: expanded ? "chevron.up" : "chevron.down")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.bottom, isLast ? 0 : 10)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.vertical, 2)
+        .contextMenu {
+            ParcelCopyButton(title: "复制物流轨迹", value: [node.time, node.text].filter { !$0.isEmpty }.joined(separator: "\n"))
+        }
     }
 }
 
@@ -171,11 +288,14 @@ struct CopyableParcelField: View {
 
     var body: some View {
         if !value.isEmpty {
-            LabeledContent(title) {
+            LabeledContent {
                 Text(value)
-                    .font(monospaced ? .body.monospaced() : .body)
+                    .font(monospaced ? .subheadline.monospaced() : .subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
                     .multilineTextAlignment(.trailing)
                     .fixedSize(horizontal: false, vertical: true)
+            } label: {
+                Text(title).font(.subheadline).foregroundStyle(.secondary)
             }
             .contentShape(Rectangle())
             .contextMenu { ParcelCopyButton(title: "复制" + title, value: value) }

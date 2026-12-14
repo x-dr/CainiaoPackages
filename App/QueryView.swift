@@ -59,16 +59,9 @@ struct QueryView: View {
                     } else if nodes.isEmpty && !loading {
                         Text("暂无轨迹，可能单号有误或尚未揽收").foregroundStyle(.secondary)
                     } else {
-                        ForEach(nodes) { node in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(node.text)
-                                if !node.time.isEmpty {
-                                    Text(node.time).font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                            .contextMenu {
-                                ParcelCopyButton(title: "复制物流轨迹", value: [node.time, node.text].filter { !$0.isEmpty }.joined(separator: "\n"))
-                            }
+                        ForEach(Array(nodes.enumerated()), id: \.offset) { index, node in
+                            ParcelTraceRow(node: node, isFirst: index == 0, isLast: index == nodes.count - 1)
+                                .listRowSeparator(.hidden)
                         }
                     }
                 }

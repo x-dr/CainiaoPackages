@@ -125,37 +125,66 @@ struct PackageListView: View {
                 PackageDetailView(parcel: pkg)
             }
             .navigationTitle("我的包裹")
-            .safeAreaInset(edge: .top) {
-                ScrollViewReader { proxy in
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(Tab.allCases) { t in
-                                Button {
-                                    tab = t
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Text(t.rawValue)
-                                        Text("\(count(t))").monospacedDigit()
-                                    }
-                                    .font(.subheadline.weight(tab == t ? .semibold : .regular))
-                                    .foregroundStyle(tab == t ? Color.white : Color.primary)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 10)
-                                    .fixedSize()
-                                    .background(tab == t ? Color.accentColor : Color.secondary.opacity(0.10), in: Capsule())
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(ParcelAppearance.canvas)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                VStack(spacing: 7) {
+                    HStack(spacing: 3) {
+                        ForEach([Tab.all, .taobao, .zto, .yto]) { t in
+                            Button {
+                                tab = t
+                            } label: {
+                                VStack(spacing: 2) {
+                                    Text(t.rawValue).font(.subheadline.weight(.semibold))
+                                    Text("\(count(t))").font(.caption2.monospacedDigit())
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityAddTraits(tab == t ? .isSelected : [])
-                                .id(t)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 7)
+                                .background(tab == t ? ParcelAppearance.card : Color.clear, in: RoundedRectangle(cornerRadius: 9))
+                                .foregroundStyle(tab == t ? Color.accentColor : Color.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(tab == t ? .isSelected : [])
+                        }
+                    }
+                    .padding(4)
+                    .background(ParcelAppearance.muted, in: RoundedRectangle(cornerRadius: 12))
+                    .padding(.horizontal, 16)
+
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 7) {
+                                ForEach([Tab.arrived, .transit, .signed, .friend, .sent, .manual]) { t in
+                                    Button {
+                                        tab = t
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Text(t.rawValue)
+                                            Text("\(count(t))").monospacedDigit()
+                                        }
+                                        .font(.caption.weight(tab == t ? .semibold : .regular))
+                                        .foregroundStyle(tab == t ? Color.white : Color.primary)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 9)
+                                        .fixedSize()
+                                        .background(tab == t ? Color.accentColor : ParcelAppearance.muted, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityAddTraits(tab == t ? .isSelected : [])
+                                    .id(t)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                        }
+                        .onChange(of: tab) { value in
+                            if value != .all && value.accountSource == nil {
+                                withAnimation { proxy.scrollTo(value, anchor: .center) }
                             }
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 7)
-                    }
-                    .onChange(of: tab) { value in
-                        withAnimation { proxy.scrollTo(value, anchor: .center) }
                     }
                 }
+                .padding(.vertical, 8)
                 .background(.bar)
             }
             .searchable(text: $search, prompt: "运单号 / 商品 / 店铺 / 收件人")
@@ -368,97 +397,145 @@ struct PackageDetailView: View {
     var body: some View {
         List {
             Section {
-                if !parcel.title.isEmpty {
-                    Text(parcel.title).font(.headline)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .contextMenu { ParcelCopyButton(title: "复制商品名称", value: parcel.title) }
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        ParcelBadge(title: ParcelAppearance.statusTitle(parcel),
+                                    color: ParcelAppearance.statusColor(parcel),
+                                    symbol: ParcelAppearance.statusIcon(parcel))
+                        Spacer()
+                        if parcel.isFriend { ParcelBadge(title: "亲友件", color: .purple) }
+                        if parcel.isSentParcel == true { ParcelBadge(title: "寄件", color: .orange) }
+                    }
+                    HStack(alignment: .top, spacing: 12) {
+                        ParcelThumbnail(parcel: parcel, size: 62)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(parcel.title.isEmpty ? (parcel.company.isEmpty ? "快递包裹" : parcel.company + "包裹") : parcel.title)
+                                .font(.headline)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if !parcel.company.isEmpty {
+                                Text(parcel.company).font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            if let shop = parcel.shopName, !shop.isEmpty {
+                                Label(shop, systemImage: "storefront").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    HStack {
+                        Text(parcel.mailNo).font(.subheadline.monospaced()).textSelection(.enabled)
+                        Spacer(minLength: 4)
+                        Button {
+                            UIPasteboard.general.string = parcel.mailNo
+                            UISelectionFeedbackGenerator().selectionChanged()
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("复制运单号")
+                    }
+                    if !parcel.route.isEmpty {
+                        Label(parcel.route, systemImage: "arrow.left.arrow.right")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if parcel.isSigned, !parcel.signedDate.isEmpty {
+                        Label("签收 · " + parcel.signedDate, systemImage: "clock")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if !parcel.isSigned && (!displayPickupCode.isEmpty || parcel.codeHidden || !displayStation.isEmpty) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if !displayPickupCode.isEmpty {
+                                HStack {
+                                    Label("取件码", systemImage: "qrcode").font(.subheadline.weight(.semibold))
+                                    Spacer()
+                                    Text(displayPickupCode).font(.title2.bold().monospaced())
+                                        .contextMenu { ParcelCopyButton(title: "复制取件码", value: displayPickupCode) }
+                                }
+                            } else if parcel.codeHidden {
+                                Text("取件码见短信 / 菜鸟 App").font(.subheadline)
+                            }
+                            if !displayStation.isEmpty { Text(displayStation).font(.caption) }
+                        }
+                        .foregroundStyle(.green)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                    }
                 }
-                CopyableParcelField("运单号", value: parcel.mailNo, monospaced: true)
+                .padding(.vertical, 5)
+                .contextMenu { ParcelCopyMenu(parcel: parcel) }
+            }
+
+            Section("物流轨迹") {
+                if loading {
+                    HStack { ProgressView(); Text("正在获取物流轨迹…").font(.subheadline) }
+                } else if !nodes.isEmpty {
+                    ForEach(Array(nodes.enumerated()), id: \.offset) { index, node in
+                        ParcelTraceRow(node: node, isFirst: index == 0, isLast: index == nodes.count - 1)
+                            .listRowSeparator(.hidden)
+                    }
+                } else if let error {
+                    Text(error).font(.subheadline).foregroundStyle(.red)
+                    Button("重新加载") {
+                        Task {
+                            loading = true
+                            self.error = nil
+                            await loadTrace()
+                            loading = false
+                        }
+                    }
+                } else {
+                    Text("暂无轨迹").font(.subheadline).foregroundStyle(.secondary)
+                }
+            }
+
+            Section("包裹信息") {
                 CopyableParcelField("店铺", value: parcel.shopName ?? "")
                 CopyableParcelField("寄件方", value: parcel.senderName ?? "")
-                CopyableParcelField("快递员姓名", value: parcel.courierName ?? "")
+                CopyableParcelField("收件人", value: parcel.receiver)
+                CopyableParcelField("绑定备注", value: parcel.bindingRemark ?? "")
+                CopyableParcelField("收件号码", value: parcel.receiverPhone ?? "")
+                CopyableParcelField("数据来源", value: parcel.carrierSource ?? "")
+                CopyableParcelField("电商来源", value: parcel.sourceDesc)
+                if parcel.goodsNum > 0 { LabeledContent("件数", value: "\(parcel.goodsNum)").font(.subheadline) }
                 CopyableParcelField("订单创建时间", value: parcel.orderCreatedAt ?? "")
-                if !parcel.company.isEmpty { CopyableParcelField("快递公司", value: parcel.company) }
-                if !parcel.statusText.isEmpty { CopyableParcelField("状态", value: parcel.statusText) }
-                if !parcel.isSigned, !displayPickupCode.isEmpty {
-                    LabeledContent("取件码") {
-                        Text(displayPickupCode).font(.title2.bold().monospaced())
-                            .foregroundStyle(.green)
-                    }
-                    .contextMenu { ParcelCopyButton(title: "复制取件码", value: displayPickupCode) }
-                } else if !parcel.isSigned, parcel.codeHidden {
-                    LabeledContent("取件码", value: "接口不下发，见短信/菜鸟 App")
-                }
-                if !displayStation.isEmpty { CopyableParcelField("驿站", value: displayStation) }
-                if parcel.isFriend { LabeledContent("类型", value: "亲友件") }
-                if !parcel.receiver.isEmpty { CopyableParcelField("收件人", value: parcel.receiver) }
-                if let remark = parcel.bindingRemark { CopyableParcelField("绑定备注", value: remark) }
-                if let phone = parcel.receiverPhone { CopyableParcelField("收件号码", value: phone) }
-                if let address = parcel.stationAddress { CopyableParcelField("驿站地址", value: address) }
-                else if !extraStationAddress.isEmpty { CopyableParcelField("驿站地址", value: extraStationAddress) }
-                if let source = parcel.carrierSource, !source.isEmpty {
-                    CopyableParcelField("数据来源", value: source)
-                }
-                if parcel.isSentParcel == true { LabeledContent("类型", value: "我寄出的") }
-                if !parcel.sourceDesc.isEmpty { CopyableParcelField("来源", value: parcel.sourceDesc) }
-                if !parcel.route.isEmpty { CopyableParcelField("线路", value: parcel.route) }
-                if parcel.goodsNum > 0 { LabeledContent("件数", value: "\(parcel.goodsNum)") }
-                if !parcel.consignDate.isEmpty { CopyableParcelField("揽收", value: parcel.consignDate) }
-                if !parcel.eta.isEmpty, !parcel.isSigned { CopyableParcelField("送达相关时间", value: parcel.eta) }
-                if !parcel.signedDate.isEmpty { CopyableParcelField("签收时间", value: parcel.signedDate) }
-                if !parcel.officeTime.isEmpty { CopyableParcelField("驿站营业", value: parcel.officeTime) }
-                if !parcel.postmanMobile.isEmpty,
-                   let url = URL(string: "tel:\(parcel.postmanMobile)") {
-                    LabeledContent("快递员") {
+                CopyableParcelField("揽收时间", value: parcel.consignDate)
+                if !parcel.isSigned { CopyableParcelField("送达相关时间", value: parcel.eta) }
+                CopyableParcelField("签收时间", value: parcel.signedDate)
+            }
+            Section("配送与联系") {
+                CopyableParcelField("驿站", value: displayStation)
+                CopyableParcelField("驿站地址", value: parcel.stationAddress ?? extraStationAddress)
+                CopyableParcelField("驿站营业", value: parcel.officeTime)
+                CopyableParcelField("详细地址", value: parcel.detailAddress)
+                CopyableParcelField("快递员姓名", value: parcel.courierName ?? "")
+                if !parcel.postmanMobile.isEmpty, let url = URL(string: "tel:\(parcel.postmanMobile)") {
+                    LabeledContent("快递员电话") {
                         Link(parcel.postmanMobile, destination: url)
                             .contextMenu { ParcelCopyButton(title: "复制快递员电话", value: parcel.postmanMobile) }
-                    }
+                    }.font(.subheadline)
                 }
-                if !parcel.detailAddress.isEmpty {
-                    CopyableParcelField("详细地址", value: parcel.detailAddress)
-                }
-                if !parcel.coordinate.isEmpty,
-                   let url = URL(string: "https://maps.apple.com/?q=\(parcel.coordinate)") {
-                    LabeledContent("订单关联坐标") {
-                        Link(parcel.coordinate, destination: url)
-                            .contextMenu { ParcelCopyButton(title: "复制订单关联坐标", value: parcel.coordinate) }
-                    }
-                }
-                if let coordinate = parcel.stationCoordinate,
-                   let url = URL(string: "https://maps.apple.com/?q=\(coordinate)") {
-                    LabeledContent("驿站坐标") { Link(coordinate, destination: url)
-                            .contextMenu { ParcelCopyButton(title: "复制驿站坐标", value: coordinate) } }
-                }
-                if !parcel.stationPhone.isEmpty,
-                   let url = URL(string: "tel:\(parcel.stationPhone)") {
+                if !parcel.stationPhone.isEmpty, let url = URL(string: "tel:\(parcel.stationPhone)") {
                     LabeledContent("驿站电话") {
                         Link(parcel.stationPhone, destination: url)
                             .contextMenu { ParcelCopyButton(title: "复制驿站电话", value: parcel.stationPhone) }
-                    }
+                    }.font(.subheadline)
                 }
-            }
-            Section("物流轨迹") {
-                if loading {
-                    HStack { ProgressView(); Text("加载中…") }
-                } else if let error {
-                    Text(error).foregroundStyle(.red)
-                } else if nodes.isEmpty {
-                    Text("暂无轨迹").foregroundStyle(.secondary)
-                } else {
-                    ForEach(nodes) { node in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(node.text)
-                            if !node.time.isEmpty {
-                                Text(node.time).font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        .contextMenu {
-                            ParcelCopyButton(title: "复制物流轨迹", value: [node.time, node.text].filter { !$0.isEmpty }.joined(separator: "\n"))
-                        }
-                    }
+                if !parcel.coordinate.isEmpty, let url = URL(string: "https://maps.apple.com/?q=\(parcel.coordinate)") {
+                    LabeledContent("订单关联坐标") {
+                        Link(parcel.coordinate, destination: url)
+                            .contextMenu { ParcelCopyButton(title: "复制订单关联坐标", value: parcel.coordinate) }
+                    }.font(.subheadline)
+                }
+                if let coordinate = parcel.stationCoordinate, let url = URL(string: "https://maps.apple.com/?q=\(coordinate)") {
+                    LabeledContent("驿站坐标") {
+                        Link(coordinate, destination: url)
+                            .contextMenu { ParcelCopyButton(title: "复制驿站坐标", value: coordinate) }
+                    }.font(.subheadline)
                 }
             }
         }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(ParcelAppearance.canvas)
         .navigationTitle("包裹详情")
         .navigationBarTitleDisplayMode(.inline)
         .task {
