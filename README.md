@@ -78,3 +78,11 @@ swiftc App/Models.swift App/ParcelParser.swift App/ParcelFilter.swift Shared/Wid
 ### 小组件待取件数量不一致
 
 Build 37 使用 App Group 容器内原子 JSON 快照同步数据，待取件没有取件码也会计数。打开 App 并刷新首页，或者进入「账号 → 小组件同步 → 重新同步小组件」。小组件会显示最后一次快照的更新时间。若显示「共享权限不可用」，检查实际安装后主 App 与 Widget 扩展的 App Groups entitlement 是否均包含同一个已授权的 group（默认项目值为 group.com.example.cainiaopackages）。无签名 IPA 本身不授予此权限；安装工具必须支持签名 App 与 Widget，并保留/正确配置 App Group。若签名工具更改 group ID，代码及双方 entitlement 必须一致。WidgetKit 时间线刷新由系统调度，不能保证即时执行。测试验证筛选及文件读写，不替代真机共享权限验证。
+
+### 使用自定义 App Group 签名（Build 38 起）
+
+项目默认公开构建使用原来的 App Group。自定义组必须是签名描述文件明确授权且专供该 App 与 Widget 使用的组；不要使用其他应用正在使用的共享组，因为物流快照包含运单与取件信息。
+
+在 GitHub Actions → Build and release unsigned IPA → Run workflow 填写可选 `app_group`，关闭 publish。自定义组构建仅上传 Actions artifact，不发布到 Releases（公开仓库的 Actions 与产物可能公开可见）。CI 检查两个目标 Info.plist 的组标识完全相同。实际签名仍必须对主 App 与 Widget 分别授权同一组。
+
+也可以本地 XcodeGen 生成项目后用 Xcode build setting `CAINIAO_APP_GROUP` 覆盖默认值，主 App 与 Widget 同时使用此设置。自定义组不等于授予权限，重新签名后若权限不匹配仍不可用。

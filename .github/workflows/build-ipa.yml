@@ -6,6 +6,11 @@ on:
         description: Publish IPA to Releases (main only)
         type: boolean
         default: true
+      app_group:
+        description: Optional dedicated authorized App Group (custom build, artifact only)
+        type: string
+        required: false
+        default: ""
   push:
     branches: [main]
   pull_request:
@@ -38,12 +43,22 @@ jobs:
       - name: Generate project
         run: xcodegen generate
       - name: Build (no signing)
+        shell: bash
+        env:
+          CUSTOM_APP_GROUP: ${{ inputs.app_group }}
         run: |
+          set -euo pipefail
+          group="${CUSTOM_APP_GROUP:-group.com.example.cainiaopackages}"
+          [[ "$group" =~ ^group\.[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$ ]]
           xcodebuild -project CainiaoPackages.xcodeproj \
             -scheme CainiaoPackages \
             -sdk iphoneos -configuration Release \
             -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO build
+            CAINIAO_APP_GROUP="$group" CODE_SIGNING_ALLOWED=NO build
+          app=build/Build/Products/Release-iphoneos/CainiaoPackages.app
+          widget="$app/PlugIns/CainiaoPackagesWidget.appex"
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print CainiaoAppGroup' "$app/Info.plist")" == "$group" ]]
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print CainiaoAppGroup' "$widget/Info.plist")" == "$group" ]]
       - name: Package IPA and checksum
         id: package
         shell: bash
@@ -72,7 +87,7 @@ jobs:
 
   release:
     needs: build
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.app_group == ''))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

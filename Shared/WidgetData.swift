@@ -33,7 +33,15 @@ enum WidgetReadState {
 }
 
 enum WidgetData {
-    static let groupID = "group.com.example.cainiaopackages"
+    // Both targets receive the identical value from their built Info.plist.
+    // Do not guess among other accessible groups or write into unrelated containers.
+    static var groupID: String {
+        if let configured = Bundle.main.object(forInfoDictionaryKey: "CainiaoAppGroup") as? String,
+           configured.hasPrefix("group."), !configured.contains("$(") {
+            return configured
+        }
+        return "group.com.example.cainiaopackages"
+    }
     static let kind = "CainiaoWidget"
     private static let fileName = "arrived-parcels-v1.json"
 
