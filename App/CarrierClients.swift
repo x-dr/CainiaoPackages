@@ -205,6 +205,7 @@ actor ZTOClient {
             var all: [ParcelItem] = []
             for window in windows {
                 var windowRawCount = 0
+                var windowSeen = Set<String>()
                 for page in 1...20 {
                     var body = extra
                     body["startTime"] = fmt.string(from: window.start)
@@ -218,14 +219,20 @@ actor ZTOClient {
                     }
                     let items = response.items
                     windowRawCount += items.count
+                    let before = windowSeen.count
                     for item in items {
                         guard let parcel = Self.parse(item, sent: sent) else {
                             throw CarrierError.badResponse("中通包裹")
                         }
-                        if seen.insert(parcel.mailNo.uppercased()).inserted { all.append(parcel) }
+                        let key = parcel.mailNo.uppercased()
+                        windowSeen.insert(key)
+                        if seen.insert(key).inserted { all.append(parcel) }
                     }
                     let hasMore = ReadPagination.hasMore(page: page, rawCount: items.count, pageSize: 50,
                         accumulated: windowRawCount, totalPages: response.totalPages, totalCount: response.totalCount)
+                    if page > 1 && !items.isEmpty && windowSeen.count == before {
+                        throw CarrierError.api("中通分页重复，已保留原缓存")
+                    }
                     if !hasMore { break }
                     if items.isEmpty || page == 20 {
                         throw CarrierError.api("中通列表分页不完整，请稍后重试")
@@ -342,11 +349,9 @@ actor YTOClient {
         let (data, resp) = try await readTransport(req, session: session, retry: ["/Order_GetReceiveList", "/Order_GetList", "/ec/order/queryRecieveOrderListByDc", "/ec/order/orderList"].contains(path))
         try Task.checkCancellation()
         guard let http = resp as? HTTPURLResponse else { throw CarrierError.badResponse("圆通") }
-        // 响应头续存新 token
-        if let newToken = http.value(forHTTPHeaderField: "jwt-token"), !newToken.isEmpty {
-            TokenStore.save(newToken, key: "ytoToken")
+        guard let json = try? JSONSerialization.jsonObject(with: data) else {
+            throw CarrierError.badResponse("圆通")
         }
-        let json = (try? JSONSerialization.jsonObject(with: data)) ?? [:]
         if http.statusCode != 200 {
             let dict = json as? [String: Any] ?? [:]
             let code = CarrierJSON.str(dict, "code", "statusCode")
@@ -369,6 +374,15 @@ actor YTOClient {
                     throw CarrierError.api("圆通登录已过期（\(code) \(message)），请重新登录")
                 }
                 throw CarrierError.api("圆通\(path) 返回 \(code) \(message)")
+            }
+        }
+        // Only a successful response to the still-current authenticated session may rotate its token.
+        if withToken {
+            guard req.value(forHTTPHeaderField: "jwt-token") == Self.token else {
+                throw CarrierError.api("圆通账号已变更，请重新同步")
+            }
+            if let newToken = http.value(forHTTPHeaderField: "jwt-token"), !newToken.isEmpty {
+                TokenStore.save(newToken, key: "ytoToken")
             }
         }
         return (json, http.allHeaderFields)
