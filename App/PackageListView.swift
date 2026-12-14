@@ -13,8 +13,17 @@ struct PackageListView: View {
     @State private var refreshingManual = false
 
     enum Tab: String, CaseIterable, Identifiable {
-        case all = "全部", arrived = "待取", transit = "运输", signed = "签收", friend = "亲友", sent = "寄件", account = "按账号", manual = "手动"
+        case all = "全部", arrived = "待取", transit = "运输", signed = "签收", friend = "亲友", sent = "寄件", taobao = "淘宝", zto = "中通", yto = "圆通", manual = "手动"
         var id: String { rawValue }
+
+        var accountSource: ParcelAccountSource? {
+            switch self {
+            case .taobao: return .cainiao
+            case .zto: return .zto
+            case .yto: return .yto
+            default: return nil
+            }
+        }
     }
 
     private var searchResults: [ParcelItem] {
@@ -56,7 +65,9 @@ struct PackageListView: View {
         case .signed: return signed.count
         case .friend: return friend.count
         case .sent: return sentParcels.count
-        case .account: return Set(filtered.map(\.id)).count
+        case .taobao: return accountParcels(.cainiao).count
+        case .zto: return accountParcels(.zto).count
+        case .yto: return accountParcels(.yto).count
         case .manual: return ManualStore.load().count
         }
     }
@@ -64,7 +75,7 @@ struct PackageListView: View {
     var body: some View {
         NavigationStack {
             List {
-                if store.needsLogin {
+                if store.needsLogin && (tab.accountSource == nil || tab == .taobao) {
                     Section {
                         Button("登录淘宝账号（菜鸟）") { showLogin = true }
                     }
@@ -72,7 +83,7 @@ struct PackageListView: View {
                 if tab != .manual && !parcelFilter.isEmpty {
                     Section {
                         HStack {
-                            Label("已筛选 \(parcelFilter.count) 项 · \(filtered.count) 件", systemImage: "line.3.horizontal.decrease.circle.fill")
+                            Label("已筛选 \(parcelFilter.count) 项 · \(tab.accountSource.map { accountParcels($0).count } ?? filtered.count) 件", systemImage: "line.3.horizontal.decrease.circle.fill")
                                 .font(.subheadline)
                             Spacer()
                             Button("清除") { parcelFilter = ParcelFilter() }
@@ -104,7 +115,9 @@ struct PackageListView: View {
                     } else {
                         section("我寄出的", sentParcels)
                     }
-                case .account: accountSection
+                case .taobao: accountSection(.cainiao)
+                case .zto: accountSection(.zto)
+                case .yto: accountSection(.yto)
                 case .manual: manualSection
                 }
             }
@@ -178,7 +191,7 @@ struct PackageListView: View {
                 }
             }
             .overlay {
-                if tab != .manual && tab != .account && count(tab) == 0 && !store.isLoading {
+                if tab != .manual && tab.accountSource == nil && count(tab) == 0 && !store.isLoading {
                     VStack(spacing: 8) {
                         Image(systemName: "shippingbox")
                             .font(.largeTitle).foregroundStyle(.secondary)
@@ -202,9 +215,9 @@ struct PackageListView: View {
                 Text(store.errorMessage ?? "")
             }
             .sheet(isPresented: $showFilters) {
-                ParcelFilterView(parcels: searchResults, draft: parcelFilter) { selection in
+                ParcelFilterView(parcels: searchResults.filter { tab.accountSource?.matches($0) ?? true }, draft: parcelFilter) { selection in
                     parcelFilter = selection
-                    if tab != .account { tab = .all }
+                    if tab.accountSource == nil { tab = .all }
                 }
             }
             .sheet(isPresented: $showLogin) {
@@ -214,30 +227,30 @@ struct PackageListView: View {
         }
     }
 
+    private func accountParcels(_ account: ParcelAccountSource) -> [ParcelItem] {
+        filtered.filter { account.matches($0) }
+    }
+
     @ViewBuilder
-    private var accountSection: some View {
-        Section {
-            Button {
-                showLogin = true
-            } label: {
-                Label("管理登录账号", systemImage: "person.crop.circle")
-            }
-            Text("按登录渠道分组，同一包裹由多个渠道同步时会显示在各自分组中；顶部总数按包裹去重。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        if filtered.isEmpty && !store.isLoading {
+    private func accountSection(_ account: ParcelAccountSource) -> some View {
+        let items = accountParcels(account)
+        let received = items.filter { $0.isSentParcel != true }
+        let sent = items.filter { $0.isSentParcel == true }
+        if items.isEmpty && !store.isLoading {
             Section {
-                Text(store.needsLogin ? "请先登录账号" : "暂无匹配包裹")
+                Text("暂无匹配包裹")
                     .foregroundStyle(.secondary)
+                Button {
+                    showLogin = true
+                } label: {
+                    Label("管理登录账号", systemImage: "person.crop.circle")
+                }
             }
         }
-        ForEach(ParcelAccountSource.allCases) { account in
-            let items = filtered.filter { account.matches($0) }.sorted {
-                max($0.time, $0.signedDate, $0.consignDate) > max($1.time, $1.signedDate, $1.consignDate)
-            }
-            section(account.rawValue, items)
-        }
+        section("待取件", received.filter { $0.isArrived && !$0.isSigned }.sorted { $0.time > $1.time })
+        section("运输中", received.filter { !$0.isArrived && !$0.isSigned }.sorted { $0.time > $1.time })
+        section("已签收", received.filter { $0.isSigned }.sorted { $0.signedDate > $1.signedDate })
+        section("我寄出的", sent.sorted { max($0.time, $0.consignDate) > max($1.time, $1.consignDate) })
     }
 
     @ViewBuilder
