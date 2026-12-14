@@ -151,3 +151,202 @@ enum ParcelParser {
         return "\(y),\(x)"
     }
 }
+
+enum CarrierJSON {
+    static func str(_ dict: [String: Any], _ keys: String...) -> String {
+        for key in keys {
+            if let s = dict[key] as? String {
+                let v = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !v.isEmpty && v.lowercased() != "null" { return v }
+            } else if let n = dict[key] as? NSNumber {
+                return n.stringValue
+            }
+        }
+        return ""
+    }
+
+    static func dict(_ value: Any?) -> [String: Any] {
+        if let d = value as? [String: Any] { return d }
+        if let s = value as? String,
+           let obj = try? JSONSerialization.jsonObject(with: Data(s.utf8)),
+           let d = obj as? [String: Any] { return d }
+        return [:]
+    }
+
+    static func list(_ value: Any?) -> [[String: Any]] {
+        if let l = value as? [[String: Any]] { return l }
+        if let s = value as? String,
+           let obj = try? JSONSerialization.jsonObject(with: Data(s.utf8)),
+           let l = obj as? [[String: Any]] { return l }
+        return []
+    }
+
+    /// 在嵌套结构里找第一个非空字符串字段（token 等字段位置不确定时用）。
+    static func findString(_ value: Any, keys: [String], depth: Int = 0) -> String {
+        guard depth < 6 else { return "" }
+        if let dict = value as? [String: Any] {
+            let direct = str(dict, keys[0])
+            if !direct.isEmpty { return direct }
+            for key in keys.dropFirst() {
+                let v = str(dict, key)
+                if !v.isEmpty { return v }
+            }
+            for v in dict.values {
+                let found = findString(v, keys: keys, depth: depth + 1)
+                if !found.isEmpty { return found }
+            }
+        } else if let list = value as? [Any] {
+            for v in list {
+                let found = findString(v, keys: keys, depth: depth + 1)
+                if !found.isEmpty { return found }
+            }
+        }
+        return ""
+    }
+
+    static func items(from json: [String: Any]) -> [[String: Any]] {
+        for container in [json, dict(json["result"]), dict(json["data"]),
+                          dict(dict(json["data"])["data"])] {
+            for key in ["items", "list", "records", "rows", "data"] {
+                let found = list(container[key])
+                if !found.isEmpty { return found }
+            }
+        }
+        return []
+    }
+
+    static func total(from json: [String: Any]) -> Int {
+        for container in [json, dict(json["result"]), dict(json["data"])] {
+            for key in ["totalCount", "total", "count"] {
+                if let n = container[key] as? NSNumber { return n.intValue }
+                if let s = container[key] as? String, let n = Int(s) { return n }
+            }
+        }
+        return 0
+    }
+
+    static func cleanPickupCode(_ raw: String) -> String {
+        let v = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if v.isEmpty || v.contains("暂无") || v.lowercased() == "null" { return "" }
+        return v
+    }
+}
+
+
+/// 中通官网 WAP 列表及物流轨迹的纯解析层，可在不使用 Keychain 的情况下回归测试。
+enum ZTOParcelParser {
+    private static func optional(_ s: String) -> String? { s.isEmpty ? nil : s }
+    private static func first(_ values: String...) -> String { values.first { !$0.isEmpty } ?? "" }
+
+    static func time(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+        if let number = Double(raw), number.isFinite {
+            let seconds = abs(number) >= 100_000_000_000 ? number / 1000 : number
+            guard seconds > 0, seconds < 32_503_680_000 else { return "" }
+            let fmt = DateFormatter()
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.timeZone = TimeZone(identifier: "Asia/Shanghai")
+            fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            return fmt.string(from: Date(timeIntervalSince1970: seconds))
+        }
+        return raw
+    }
+
+    private static func traceText(_ t: [String: Any]) -> String {
+        let full = CarrierJSON.str(t, "traceDescText", "originalDesc")
+        if !full.isEmpty { return full }
+        let fragments = CarrierJSON.list(t["traceDesc"]).map { CarrierJSON.str($0, "value") }.joined()
+        return first(fragments, CarrierJSON.str(t, "traceDesc", "desc", "description", "content", "remark", "simplifiedDescText", "traceTypeDesc"))
+    }
+
+    static func nodes(from traces: [[String: Any]]) -> [TraceNode] {
+        traces.compactMap { t -> TraceNode? in
+            let text = traceText(t)
+            guard !text.isEmpty else { return nil }
+            return TraceNode(time: time(CarrierJSON.str(t, "traceTime", "time", "scanTime")), text: text)
+        }.sorted { $0.time > $1.time }
+    }
+
+    static func parse(_ item: [String: Any], sent: Bool) -> ParcelItem? {
+        let mailNo = CarrierJSON.str(item, "billCode", "waybillCode", "mailNo", "billNo")
+        guard !mailNo.isEmpty else { return nil }
+        let latest = CarrierJSON.dict(item["latestTrace"])
+        let pick = CarrierJSON.dict(item["pickAgent"])
+        let channel = CarrierJSON.dict(item["orderChannel"])
+        let traceCode = CarrierJSON.str(latest, "traceTypeCode", "traceScanType").uppercased()
+        let orderCode = CarrierJSON.str(item, "orderBillStatus").uppercased()
+        let scene = CarrierJSON.str(latest, "traceSceneCode").uppercased()
+        var status = first(CarrierJSON.str(latest, "traceTypeDesc"), CarrierJSON.str(item, "billStatusDesc", "statusDesc", "status"))
+        var statusCode = first(orderCode, traceCode)
+        let negative = ["未签收", "待签收", "拒签", "拒收", "拒绝签收", "签收失败", "签收异常", "签收中", "未妥投"]
+        let signed = !negative.contains(where: { status.contains($0) }) &&
+            (["SIGNED", "SIGN", "DELIVERED"].contains(orderCode) ||
+             ["SIGNED", "SIGN", "DELIVERED", "6"].contains(traceCode) ||
+             scene == "SIGNED_PICKUP" || status == "签收" || status.contains("已签收") ||
+             status.contains("本人签收") || status.contains("代签收") || status.contains("已取件") ||
+             status.contains("签收成功") || status.contains("妥投"))
+        if signed {
+            status = "已签收"
+            statusCode = "SIGNED"
+        } else if traceCode == "5" || status.contains("待取") || status.contains("到站") || status.contains("已入库") {
+            status = "待取件"
+            statusCode = "ARRIVED"
+        }
+        let latestTime = time(first(CarrierJSON.str(latest, "traceTime", "time"), CarrierJSON.str(item, "scanTime", "formattedScanTime", "updateDate")))
+        let stationPhone = CarrierJSON.list(latest["traceDesc"]).first {
+            CarrierJSON.str($0, "type") == "AGENT_PHONE"
+        }.map { CarrierJSON.str($0, "value") } ?? ""
+        let pickup = CarrierJSON.cleanPickupCode(CarrierJSON.str(pick, "pickCode"))
+        var parcel = ParcelItem(
+            mailNo: mailNo, company: "中通快递", status: status,
+            title: CarrierJSON.str(item, "goodsName", "itemName", "title"),
+            station: first(CarrierJSON.str(pick, "agentName"), CarrierJSON.str(latest, "traceAgentPointName")),
+            pickupCode: signed ? "" : pickup, statusCode: statusCode,
+            receiver: CarrierJSON.str(item, "receiveName", "receiverName"),
+            latest: first(traceText(latest), CarrierJSON.str(item, "describe")),
+            time: latestTime, signedDate: signed ? latestTime : "",
+            sourceDesc: "中通",
+            route: [CarrierJSON.str(item, "senderCity", "sendCity", "sendCityName"),
+                    CarrierJSON.str(item, "receiveCity", "receiverCity", "receiveCityName")].filter { !$0.isEmpty }.joined(separator: " → "),
+            consignDate: time(CarrierJSON.str(item, "sendTime")),
+            stationPhone: first(CarrierJSON.str(pick, "agentPhone"), stationPhone),
+            postmanMobile: CarrierJSON.str(latest, "traceCourierPhone")
+        )
+        parcel.carrierSource = "中通"
+        parcel.carrierCode = "ZTO"
+        parcel.isSentParcel = sent
+        parcel.sourceIcon = sent ? "SEND" : "RECEIVE"
+        parcel.senderName = optional(CarrierJSON.str(item, "senderName", "sendName"))
+        parcel.courierName = optional(CarrierJSON.str(latest, "traceCourierName"))
+        parcel.orderCreatedAt = optional(time(CarrierJSON.str(item, "orderCreateTime", "createTime")))
+        parcel.receiverPhone = optional(CarrierJSON.str(item, "receiveMobile", "receivePhone", "receiverMobile"))
+        parcel.stationAddress = optional(CarrierJSON.str(pick, "agentAddress"))
+        let channelCode = CarrierJSON.str(channel, "code").uppercased()
+        parcel.sourceCode = optional(channelCode)
+        if channelCode == "PDD" || CarrierJSON.str(item, "partnerId") == "PDD_WAY_BILL" {
+            parcel.sourceCode = "PDD"
+            parcel.sourceDesc = "拼多多"
+        } else if let name = optional(CarrierJSON.str(channel, "name")) {
+            parcel.sourceDesc = name
+        }
+        if sent {
+            if parcel.sourceCode == nil { parcel.sourceCode = "GENERAL_SENDER" }
+        } else {
+            let role = CarrierJSON.dict(item["orderRole"])
+            let flag = first(CarrierJSON.str(item, "isReceiver"), CarrierJSON.str(role, "isReceiver")).lowercased()
+            let tag = CarrierJSON.str(item, "contactTag")
+            parcel.bindingRemark = optional(tag)
+            if flag == "0" || flag == "false" {
+                parcel.isFriend = true
+                parcel.receiverRelation = "1"
+            } else if flag == "1" || flag == "true" {
+                parcel.receiverRelation = "0"
+            } else if !tag.isEmpty {
+                parcel.isFriend = true
+                parcel.receiverRelation = "1"
+            }
+        }
+        if parcel.isSigned { parcel.pickupCode = ""; parcel.codeHidden = false }
+        return parcel
+    }
+}

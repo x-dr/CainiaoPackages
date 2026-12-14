@@ -43,6 +43,10 @@ struct ParcelSummaryRow: View {
                     Text(parcel.title.isEmpty ? (parcel.company.isEmpty ? "快递包裹" : parcel.company + "包裹") : parcel.title)
                         .font(.headline).foregroundStyle(.primary)
                         .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    if let sender = parcel.senderName, !sender.isEmpty {
+                        Label("寄件方："+sender, systemImage: "shippingbox")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
                     if let shop = parcel.shopName, !shop.isEmpty {
                         Label(shop, systemImage: "storefront")
                             .font(.subheadline).foregroundStyle(.secondary)
@@ -142,7 +146,7 @@ struct ParcelCopyMenu: View {
     private var summary: String {
         var fields: [(String, String)] = [
             ("运单号", parcel.mailNo), ("快递公司", parcel.company), ("状态", parcel.statusText),
-            ("商品", parcel.title), ("店铺", parcel.shopName ?? ""), ("来源", parcel.sourceDesc),
+            ("商品", parcel.title), ("店铺", parcel.shopName ?? ""), ("寄件方", parcel.senderName ?? ""), ("来源", parcel.sourceDesc),
             ("收件人", parcel.receiver), ("收件号码", parcel.receiverPhone ?? ""),
             ("绑定备注", parcel.bindingRemark ?? ""), ("线路", parcel.route),
             ("收件地址", parcel.detailAddress), ("驿站", parcel.station),

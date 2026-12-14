@@ -31,7 +31,7 @@ struct PackageListView: View {
         let visible = store.packages.filter { !$0.isSigned || !hiddenSet.contains($0.mailNo) }
         guard !keyword.isEmpty else { return visible }
         return visible.filter {
-            [$0.mailNo, $0.title, $0.company, $0.pickupCode, $0.station, $0.receiverDisplay, $0.sourceDesc, $0.route, $0.shopName ?? ""]
+            [$0.mailNo, $0.title, $0.company, $0.pickupCode, $0.station, $0.receiverDisplay, $0.sourceDesc, $0.route, $0.shopName ?? "", $0.senderName ?? "", $0.carrierSource ?? ""]
                 .contains { $0.localizedCaseInsensitiveContains(keyword) }
         }
     }
@@ -375,6 +375,9 @@ struct PackageDetailView: View {
                 }
                 CopyableParcelField("运单号", value: parcel.mailNo, monospaced: true)
                 CopyableParcelField("店铺", value: parcel.shopName ?? "")
+                CopyableParcelField("寄件方", value: parcel.senderName ?? "")
+                CopyableParcelField("快递员姓名", value: parcel.courierName ?? "")
+                CopyableParcelField("订单创建时间", value: parcel.orderCreatedAt ?? "")
                 if !parcel.company.isEmpty { CopyableParcelField("快递公司", value: parcel.company) }
                 if !parcel.statusText.isEmpty { CopyableParcelField("状态", value: parcel.statusText) }
                 if !parcel.isSigned, !displayPickupCode.isEmpty {

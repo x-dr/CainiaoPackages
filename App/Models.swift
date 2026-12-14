@@ -37,6 +37,9 @@ struct ParcelItem: Identifiable, Codable, Hashable {
     var shopName: String? = nil // 店铺名或 sellerNick 原值
     var sourceIcon: String? = nil // featureObj.iconFromSource
     var tradeStatus: String? = nil // 订单交易状态，不等同于物流签收
+    var senderName: String? = nil // 寄件方，不冒充商品或店铺
+    var courierName: String? = nil
+    var orderCreatedAt: String? = nil // 订单创建时间，不等同揽收时间
     var carrierSource: String? = nil // 数据来源渠道：菜鸟 / 中通 / 圆通 / 菜鸟+中通 等
     var isSentParcel: Bool? = nil // true = 我寄出的包裹（中通/圆通寄件列表）
 

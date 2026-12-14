@@ -183,3 +183,38 @@ precondition(ParcelAccountSource.yto.matches(accountParcel))
 accountParcel.carrierSource = ""
 precondition(ParcelAccountSource.sources(for: accountParcel) == [.unknown])
 print("Parcel account source regression checks passed (10 assertions)")
+
+
+// Synthetic ZTO WAP fixtures: no real tokens, waybills, names, addresses or phone numbers.
+let ztoFixture: [String: Any] = [
+    "billCode": "TEST-ZTO-1", "orderBillStatus": "SIGNED", "isReceiver": false,
+    "contactTag": "家人", "senderName": "测试寄件方", "receiveName": "测试收件人",
+    "orderCreateTime": 1796730128000 as Int64, "senderCity": "测试甲", "receiveCity": "测试乙",
+    "orderChannel": ["code": "PDD", "name": ""], "pickAgent": NSNull(),
+    "latestTrace": ["traceTypeCode": "SIGNED", "traceSceneCode": "SIGNED_PICKUP",
+        "traceTypeDesc": "已签收", "traceTime": 1796982994000 as Int64,
+        "traceDescText": "测试完整轨迹", "traceAgentPointName": "测试驿站",
+        "traceCourierName": "测试快递员", "traceCourierPhone": "00000000000",
+        "traceDesc": [["type": "AGENT_PHONE", "value": "00000000000"]]]
+]
+let zto = ZTOParcelParser.parse(ztoFixture, sent: false)!
+precondition(zto.isSigned && !zto.isArrived && zto.pickupCode.isEmpty)
+precondition(zto.isFriend && zto.receiverRelation == "1" && zto.bindingRemark == "家人")
+precondition(zto.senderName == "测试寄件方" && zto.title.isEmpty && zto.shopName == nil)
+precondition(zto.sourceDesc == "拼多多" && zto.carrierSource == "中通")
+precondition(zto.latest == "测试完整轨迹" && zto.station == "测试驿站")
+precondition(zto.stationPhone == "00000000000" && zto.courierName == "测试快递员")
+precondition(zto.time == "2026-12-11 17:56:34" && zto.signedDate == zto.time)
+precondition(zto.orderCreatedAt != nil && zto.consignDate.isEmpty)
+precondition(ParcelFilterGroup.kind.values(for: zto) == ["收件"])
+precondition(ParcelAccountSource.zto.matches(zto) && !ParcelAccountSource.cainiao.matches(zto))
+let ztoFragments = ZTOParcelParser.nodes(from: [["traceTime": "1796982994000", "traceDesc": [["type": "TEXT", "value": "测试"], ["type": "TEXT", "value": "轨迹"]]]])
+precondition(ztoFragments.first?.text == "测试轨迹" && ztoFragments.first?.time == zto.time)
+let ztoNegative = ZTOParcelParser.parse(["waybillCode": "TEST-ZTO-2", "latestTrace": ["traceTypeDesc": "未签收"]], sent: false)!
+precondition(!ztoNegative.isSigned)
+let ztoSent = ZTOParcelParser.parse(["waybillCode": "TEST-ZTO-3", "isReceiver": false], sent: true)!
+precondition(ztoSent.isSentParcel == true && !ztoSent.isFriend)
+var ztoOwn = ztoFixture
+ztoOwn["isReceiver"] = true
+precondition(ZTOParcelParser.parse(ztoOwn, sent: false)?.isFriend == false)
+print("ZTO WAP parser regression checks passed")

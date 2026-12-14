@@ -55,85 +55,6 @@ enum TokenStore {
 
 // MARK: - JSON 容错工具
 
-enum CarrierJSON {
-    static func str(_ dict: [String: Any], _ keys: String...) -> String {
-        for key in keys {
-            if let s = dict[key] as? String {
-                let v = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !v.isEmpty && v.lowercased() != "null" { return v }
-            } else if let n = dict[key] as? NSNumber {
-                return n.stringValue
-            }
-        }
-        return ""
-    }
-
-    static func dict(_ value: Any?) -> [String: Any] {
-        if let d = value as? [String: Any] { return d }
-        if let s = value as? String,
-           let obj = try? JSONSerialization.jsonObject(with: Data(s.utf8)),
-           let d = obj as? [String: Any] { return d }
-        return [:]
-    }
-
-    static func list(_ value: Any?) -> [[String: Any]] {
-        if let l = value as? [[String: Any]] { return l }
-        if let s = value as? String,
-           let obj = try? JSONSerialization.jsonObject(with: Data(s.utf8)),
-           let l = obj as? [[String: Any]] { return l }
-        return []
-    }
-
-    /// 在嵌套结构里找第一个非空字符串字段（token 等字段位置不确定时用）。
-    static func findString(_ value: Any, keys: [String], depth: Int = 0) -> String {
-        guard depth < 6 else { return "" }
-        if let dict = value as? [String: Any] {
-            let direct = str(dict, keys[0])
-            if !direct.isEmpty { return direct }
-            for key in keys.dropFirst() {
-                let v = str(dict, key)
-                if !v.isEmpty { return v }
-            }
-            for v in dict.values {
-                let found = findString(v, keys: keys, depth: depth + 1)
-                if !found.isEmpty { return found }
-            }
-        } else if let list = value as? [Any] {
-            for v in list {
-                let found = findString(v, keys: keys, depth: depth + 1)
-                if !found.isEmpty { return found }
-            }
-        }
-        return ""
-    }
-
-    static func items(from json: [String: Any]) -> [[String: Any]] {
-        for container in [json, dict(json["result"]), dict(json["data"]),
-                          dict(dict(json["data"])["data"])] {
-            for key in ["items", "list", "records", "rows", "data"] {
-                let found = list(container[key])
-                if !found.isEmpty { return found }
-            }
-        }
-        return []
-    }
-
-    static func total(from json: [String: Any]) -> Int {
-        for container in [json, dict(json["result"]), dict(json["data"])] {
-            for key in ["totalCount", "total", "count"] {
-                if let n = container[key] as? NSNumber { return n.intValue }
-                if let s = container[key] as? String, let n = Int(s) { return n }
-            }
-        }
-        return 0
-    }
-
-    static func cleanPickupCode(_ raw: String) -> String {
-        let v = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if v.isEmpty || v.contains("暂无") || v.lowercased() == "null" { return "" }
-        return v
-    }
-}
 
 private func carrierSession() -> URLSession {
     let cfg = URLSessionConfiguration.ephemeral
@@ -267,6 +188,14 @@ actor ZTOClient {
                     body["pageIndex"] = page
                     body["pageSize"] = 50
                     let json = try await post(path, body: body)
+                    let result = CarrierJSON.dict(json["result"])
+                    guard result["items"] is [[String: Any]] || result["items"] is String
+                            || json["items"] is [[String: Any]] || json["items"] is String
+                            || result["list"] is [[String: Any]] || result["records"] is [[String: Any]]
+                            || result["rows"] is [[String: Any]] || result["data"] is [[String: Any]]
+                            || json["data"] is [String: Any] else {
+                        throw CarrierError.badResponse("中通列表")
+                    }
                     let items = CarrierJSON.items(from: json)
                     windowRawCount += items.count
                     for item in items {
@@ -276,22 +205,23 @@ actor ZTOClient {
                         all.append(parcel)
                     }
                     let total = CarrierJSON.total(from: json)
-                    if items.isEmpty || items.count < 50
-                        || (total > 0 && windowRawCount >= total) {
-                        break
+                    let totalPage = Int(CarrierJSON.str(result, "totalPage")) ?? 0
+                    let hasMore = totalPage > 0 ? page < totalPage
+                        : (total > 0 ? windowRawCount < total : items.count >= 50)
+                    if !hasMore { break }
+                    if items.isEmpty || page == 20 {
+                        throw CarrierError.api("中通列表分页不完整，请稍后重试")
                     }
                 }
             }
             return all
         }
 
-        // 收件列表参数与中通微信小程序抓包一致（2026-12-14 用户抓包实证）：
+        // 收件列表参数与中通官网 WAP 抓包一致（2026-12-14）：
         // statusList:[] + contactLabelValues:[] + loadMore:false，
         // 不带 billStatus / needContactsInternal。抓包响应含亲情号件
         // （contactTag 非空、isReceiver=false），证明这套参数下发亲友件。
-        // 注意抓包 token 是小程序渠道、App 用官网渠道 token，亲情号绑定在
-        // 账号体系，理论上同数据，但官网 token 是否下发亲友件未经实证，
-        // 以真机刷新结果为准，不要据此写死结论。
+        // 官网 WAP 响应已观察到亲友件；App 登录后的实际同步仍需真机验证。
         // 旧版用的投诉页参数（billStatus 子集 + needContactsInternal:false）
         // 会漏亲友件，已弃用；needContactsInternal:true 兜底请求也一并去掉，
         // 避免每段多拉一遍无谓请求。
@@ -336,87 +266,14 @@ actor ZTOClient {
     }
 
     private static func nodes(from traces: [[String: Any]]) -> [TraceNode] {
-        let nodes = traces.compactMap { t -> TraceNode? in
-            let text = CarrierJSON.str(t, "traceDesc", "desc", "description",
-                                       "traceTypeDesc", "content", "remark")
-            guard !text.isEmpty else { return nil }
-            return TraceNode(time: CarrierJSON.str(t, "traceTime", "time", "scanTime"),
-                             text: text)
-        }
-        if nodes.allSatisfy({ $0.time.count >= 10 }) {
-            return nodes.sorted { $0.time > $1.time }
-        }
-        return nodes.reversed()
+        ZTOParcelParser.nodes(from: traces)
     }
 
     private static func parse(_ item: [String: Any], sent: Bool) -> ParcelItem? {
-        let mailNo = CarrierJSON.str(item, "billCode", "mailNo", "waybillCode", "billNo")
-        guard !mailNo.isEmpty else { return nil }
-        let latest = CarrierJSON.dict(item["latestTrace"])
-        let pick = CarrierJSON.dict(item["pickAgent"])
-        let typeCode = CarrierJSON.str(latest, "traceTypeCode")
-        var status = CarrierJSON.str(latest, "traceTypeDesc", "traceDesc")
-        if status.isEmpty { status = CarrierJSON.str(item, "billStatusDesc", "statusDesc", "status") }
-        var statusCode = ""
-        if typeCode == "5" || status.contains("到站") || status.contains("待取") {
-            status = "待取件"; statusCode = "ARRIVED"
-        } else if typeCode == "6" || status.contains("签收") {
-            status = "已签收"; statusCode = "SIGN"
-        }
-        let sendCity = CarrierJSON.str(item, "sendCity", "senderCity", "sendCityName")
-        let receiveCity = CarrierJSON.str(item, "receiveCity", "receiverCity", "receiveCityName")
-        var parcel = ParcelItem(
-            mailNo: mailNo,
-            company: "中通快递",
-            status: status,
-            title: CarrierJSON.str(item, "goodsName", "itemName", "title"),
-            station: CarrierJSON.str(pick, "agentName"),
-            pickupCode: statusCode == "SIGN" ? ""
-                : CarrierJSON.cleanPickupCode(CarrierJSON.str(pick, "pickCode")),
-            statusCode: statusCode,
-            receiver: CarrierJSON.str(item, "receiveName", "receiverName"),
-            latest: CarrierJSON.str(latest, "traceDesc", "desc", "description"),
-            time: CarrierJSON.str(latest, "traceTime", "time"),
-            route: [sendCity, receiveCity].filter { !$0.isEmpty }.joined(separator: " → "),
-            consignDate: CarrierJSON.str(item, "createTime", "orderCreateTime", "sendTime")
-        )
-        parcel.sourceDesc = "中通"
-        parcel.carrierSource = "中通"
-        parcel.isSentParcel = sent
-        if !sent {
-            // 官网 JS: thirdPerson = !isReceiver。收件人不是本人账号手机号
-            // 的包裹（亲友/代收）isReceiver=false，映射为亲友件标记。
-            let role = CarrierJSON.dict(item["orderRole"])
-            let isReceiver = CarrierJSON.str(item, "isReceiver")
-            let roleReceiver = CarrierJSON.str(role, "isReceiver")
-            let flag = !isReceiver.isEmpty ? isReceiver : roleReceiver
-            if flag == "0" || flag.lowercased() == "false" {
-                parcel.isFriend = true
-                parcel.receiverRelation = "1"
-            } else if flag == "1" || flag.lowercased() == "true" {
-                parcel.receiverRelation = "0"
-            }
-            // 亲情号/联系人标签：抓包实证亲友件 contactTag="家人"、
-            // isReceiver=false。contactTag 非空即亲友件，标签本身
-            // （如「家人」）存 bindingRemark 在详情页显示。
-            let contactTag = CarrierJSON.str(item, "contactTag")
-            if !contactTag.isEmpty {
-                parcel.isFriend = true
-                parcel.receiverRelation = "1"
-                parcel.bindingRemark = contactTag
-            }
-        }
-        parcel.stationAddress = {
-            let a = CarrierJSON.str(pick, "agentAddress")
-            return a.isEmpty ? nil : a
-        }()
-        if sent {
-            parcel.sourceCode = "GENERAL_SENDER"
-            parcel.sourceIcon = "SEND"
-        }
-        return parcel
+        ZTOParcelParser.parse(item, sent: sent)
     }
 }
+
 
 // MARK: - 圆通
 
@@ -676,6 +533,14 @@ enum ParcelMerger {
             if existing.time.isEmpty { existing.time = carrier.time }
             if existing.company.isEmpty { existing.company = carrier.company }
             if existing.receiver.isEmpty { existing.receiver = carrier.receiver }
+            if existing.senderName == nil { existing.senderName = carrier.senderName }
+            if existing.courierName == nil { existing.courierName = carrier.courierName }
+            if existing.orderCreatedAt == nil { existing.orderCreatedAt = carrier.orderCreatedAt }
+            if existing.stationPhone.isEmpty { existing.stationPhone = carrier.stationPhone }
+            if existing.postmanMobile.isEmpty { existing.postmanMobile = carrier.postmanMobile }
+            if existing.signedDate.isEmpty && carrier.isSigned { existing.signedDate = carrier.signedDate }
+            if existing.receiverPhone == nil { existing.receiverPhone = carrier.receiverPhone }
+            if existing.sourceDesc.isEmpty { existing.sourceDesc = carrier.sourceDesc }
             // 菜鸟没标亲友但承运商说是第三人收件时，补亲友标记与标签
             if !existing.isFriend && carrier.isFriend {
                 existing.isFriend = true
