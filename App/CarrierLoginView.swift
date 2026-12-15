@@ -41,6 +41,8 @@ struct AccountsView: View {
     @State private var logoutTarget: PackageStore.Channel?
     @State private var confirmLogout = false
     @State private var logoutError: String?
+    @AppStorage("compactParcelRows") private var compactParcelRows = false
+    @AppStorage("groupPickupByStation") private var groupPickupByStation = false
 
     var body: some View {
         NavigationStack {
@@ -93,6 +95,11 @@ struct AccountsView: View {
                             }
                             .font(.footnote).foregroundStyle(.secondary)
                         }
+                        Divider()
+                        Label("浏览偏好", systemImage: "list.bullet")
+                            .font(.headline)
+                        Toggle("紧凑显示已签收包裹", isOn: $compactParcelRows)
+                        Toggle("待取件按驿站分组", isOn: $groupPickupByStation)
                         Divider()
                         Label("隐私与安全", systemImage: "lock.shield")
                             .font(.headline)

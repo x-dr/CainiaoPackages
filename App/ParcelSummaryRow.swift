@@ -61,12 +61,43 @@ struct ParcelBadge: View {
 
 struct ParcelSummaryRow: View {
     let parcel: ParcelItem
+    var note: String = ""
+    @AppStorage("compactParcelRows") private var compact = false
 
     private var title: String {
         parcel.title.isEmpty ? (parcel.company.isEmpty ? "快递包裹" : parcel.company + "包裹") : parcel.title
     }
 
+    @ViewBuilder
     var body: some View {
+        if compact && parcel.isSigned {
+            compactRow
+        } else {
+            standardRow
+        }
+    }
+
+    private var compactRow: some View {
+        HStack(spacing: 9) {
+            ParcelThumbnail(parcel: parcel, size: 36)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                Text([parcel.company, parcel.mailNo].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
+                if !note.isEmpty {
+                    Text(note).font(.caption).foregroundStyle(.orange).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(.secondary)
+                .accessibilityLabel("已签收")
+        }
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    private var standardRow: some View {
         VStack(alignment: .leading, spacing: 8) {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 5) {
@@ -100,6 +131,7 @@ struct ParcelSummaryRow: View {
                 }
                 Spacer(minLength: 0)
             }
+            if !note.isEmpty { metadata(note, icon: "note.text") }
             if !parcel.receiverDisplay.isEmpty { metadata(parcel.receiverDisplay, icon: "person.crop.circle") }
             if !parcel.station.isEmpty { metadata(parcel.station, icon: "mappin.and.ellipse") }
             if !parcel.route.isEmpty { metadata(parcel.route, icon: "arrow.left.arrow.right") }

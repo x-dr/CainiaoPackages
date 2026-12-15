@@ -324,3 +324,16 @@ precondition(memo.value(for: "accountA", now: now) == "value")
 precondition(memo.value(for: "accountB", now: now) == nil)
 precondition(memo.value(for: "accountA", now: now.addingTimeInterval(301)) == nil)
 print("Incremental sync and cache TTL regression checks passed")
+
+
+var stationParcel = parcel("待取件", pickup: "3-2-105")
+stationParcel.station = "驿站 A"
+let stationGroups = ParcelPresentation.stationGroups([stationParcel, parcel("运输中")])
+precondition(stationGroups.count == 2)
+precondition(ParcelPresentation.selectedPickupCodes(["TEST001"], parcels: [stationParcel]) == ["3-2-105"])
+precondition(ParcelPresentation.selectedPickupCodes(["TEST001"], parcels: [parcel("已签收", pickup: "OLD")]).isEmpty)
+precondition(ParcelPresentation.archivable(["test001"], parcels: [parcel("已签收")]) == Set(["TEST001"]))
+precondition(ParcelPresentation.archivable(["TEST001"], parcels: [stationParcel]).isEmpty)
+precondition(ParcelNotes.key(scope: "accountA", mailNo: "abc") != ParcelNotes.key(scope: "accountB", mailNo: "abc"))
+precondition(ParcelNotes.normalized(String(repeating: "a", count: 200)).count == 160)
+print("Parcel grouping, batch actions and scoped notes regression checks passed")

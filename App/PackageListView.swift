@@ -17,6 +17,13 @@ struct PackageListView: View {
     @State private var selection = TrackingNumberSelection()
     @State private var showCopyConfirmation = false
     @State private var copiedCount = 0
+    @State private var copiedKind = "运单号"
+    @AppStorage("groupPickupByStation") private var groupPickupByStation = false
+    @State private var notes = ParcelNotes.load()
+    @State private var noteTarget: String?
+    @State private var noteDraft = ""
+    @State private var showNoteEditor = false
+    @State private var showArchiveConfirmation = false
 
     enum Tab: String, CaseIterable, Identifiable {
         case all = "全部", arrived = "待取", transit = "运输", signed = "签收", friend = "亲友", sent = "寄件", taobao = "淘宝", zto = "中通", yto = "圆通", manual = "手动"
@@ -37,7 +44,7 @@ struct PackageListView: View {
         let visible = store.packages.filter { !$0.isSigned || !hiddenSet.contains($0.mailNo) }
         guard !keyword.isEmpty else { return visible }
         return visible.filter {
-            [$0.mailNo, $0.title, $0.company, $0.pickupCode, $0.station, $0.receiverDisplay, $0.sourceDesc, $0.route, $0.shopName ?? "", $0.senderName ?? "", $0.carrierSource ?? ""]
+            [$0.mailNo, $0.title, $0.company, $0.pickupCode, $0.station, $0.receiverDisplay, $0.sourceDesc, $0.route, $0.shopName ?? "", $0.senderName ?? "", $0.carrierSource ?? "", note(for: $0.mailNo)]
                 .contains { $0.localizedCaseInsensitiveContains(keyword) }
         }
     }
@@ -329,11 +336,20 @@ struct PackageListView: View {
                 }
                 }
             }
-            .alert("已复制 \(copiedCount) 个运单号", isPresented: $showCopyConfirmation) {
+            .alert("已复制 \(copiedCount) 个" + copiedKind, isPresented: $showCopyConfirmation) {
                 Button("确定", role: .cancel) {}
             } message: {
-                Text("每行一个运单号，可直接粘贴到其他应用。")
+                Text("每行一个，可直接粘贴到其他应用。")
             }
+            .alert("包裹备注", isPresented: $showNoteEditor) {
+                TextField("输入备注（最多160字）", text: $noteDraft)
+                Button("取消", role: .cancel) { noteTarget = nil }
+                Button("保存") { saveNote() }
+            }
+            .confirmationDialog("归档所选已签收包裹？", isPresented: $showArchiveConfirmation, titleVisibility: .visible) {
+                Button("归档已签收包裹", role: .destructive) { archiveSelection() }
+                Button("取消", role: .cancel) {}
+            } message: { Text("未签收和手动查询记录不受影响，可在签收分类恢复。") }
             .overlay {
                 if tab != .manual && tab.accountSource == nil && count(tab) == 0 && !store.isLoading && store.errorMessage == nil {
                     VStack(spacing: 8) {
@@ -370,6 +386,11 @@ struct PackageListView: View {
         .onChange(of: scenePhase) { phase in
             if phase == .active { Task { await store.restoreSnapshot() } }
         }
+        .onChange(of: store.accountScope) { _ in
+            endSelection()
+            noteTarget = nil
+            showNoteEditor = false
+        }
     }
 
     private var selectionBar: some View {
@@ -381,6 +402,20 @@ struct PackageListView: View {
                     .disabled(selection.count == 0)
             }
             Spacer(minLength: 4)
+            Menu {
+                Button {
+                    copyPickupCodes()
+                } label: { Label("复制取件码", systemImage: "qrcode") }
+                    .disabled(selectedCodes.isEmpty)
+                Button(role: .destructive) { showArchiveConfirmation = true } label: {
+                    Label("归档已签收", systemImage: "archivebox")
+                }
+                .disabled(archivableSelection.isEmpty)
+            } label: {
+                Image(systemName: "ellipsis.circle").font(.title2)
+                    .frame(minWidth: 44, minHeight: 44)
+            }
+            .accessibilityLabel("更多批量操作")
             Button {
                 copySelection()
             } label: {
@@ -414,9 +449,57 @@ struct PackageListView: View {
         guard selection.count > 0 else { return }
         UIPasteboard.general.string = selection.clipboardText
         copiedCount = selection.count
+        copiedKind = "运单号"
         endSelection()
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         showCopyConfirmation = true
+    }
+
+    private var selectedCodes: [String] {
+        ParcelPresentation.selectedPickupCodes(selection.numbers, parcels: store.packages)
+    }
+
+    private var archivableSelection: Set<String> {
+        ParcelPresentation.archivable(selection.numbers, parcels: store.packages)
+    }
+
+    private func copyPickupCodes() {
+        let codes = selectedCodes
+        guard !codes.isEmpty else { return }
+        UIPasteboard.general.string = codes.joined(separator: "\n")
+        copiedCount = codes.count
+        copiedKind = "取件码"
+        endSelection()
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        showCopyConfirmation = true
+    }
+
+    private func archiveSelection() {
+        let numbers = archivableSelection
+        guard !numbers.isEmpty else { return }
+        hiddenRaw = hiddenSet.union(numbers).sorted().joined(separator: ",")
+        endSelection()
+    }
+
+    private func note(for mailNo: String) -> String {
+        guard !store.accountScope.isEmpty else { return "" }
+        return notes[ParcelNotes.key(scope: store.accountScope, mailNo: mailNo)] ?? ""
+    }
+
+    private func editNote(_ mailNo: String) {
+        guard !store.accountScope.isEmpty else { return }
+        noteTarget = ParcelNotes.key(scope: store.accountScope, mailNo: mailNo)
+        noteDraft = notes[noteTarget ?? ""] ?? ""
+        showNoteEditor = true
+    }
+
+    private func saveNote() {
+        guard let key = noteTarget, !store.accountScope.isEmpty,
+              key.hasPrefix(store.accountScope + "|") else { return }
+        let value = ParcelNotes.normalized(noteDraft)
+        if value.isEmpty { notes.removeValue(forKey: key) } else { notes[key] = value }
+        ParcelNotes.save(notes)
+        noteTarget = nil
     }
 
     private func selectionRow<Content: View>(_ mailNo: String, @ViewBuilder content: () -> Content) -> some View {
@@ -616,28 +699,43 @@ struct PackageListView: View {
     @ViewBuilder
     private func section(_ title: String, _ items: [ParcelItem]) -> some View {
         if !items.isEmpty {
-            Section("\(title)（\(items.count)）") {
-                ForEach(items) { pkg in
-                    if selecting {
-                        selectionRow(pkg.mailNo) { ParcelSummaryRow(parcel: pkg) }
-                    } else {
-                    NavigationLink(value: pkg) { ParcelSummaryRow(parcel: pkg) }
-                        .contextMenu {
-                            Button {
-                                selecting = true
-                                selection.add([pkg.mailNo])
-                            } label: {
-                                Label("多选运单号", systemImage: "checkmark.circle")
-                            }
-                            ParcelCopyMenu(parcel: pkg)
-                            if pkg.isSigned {
-                                Button {
-                                    hiddenRaw = (Array(hiddenSet) + [pkg.mailNo]).joined(separator: ",")
-                                } label: { Label("归档隐藏", systemImage: "archivebox") }
-                            }
-                        }
+            if title == "待取件" && groupPickupByStation {
+                ForEach(ParcelPresentation.stationGroups(items)) { group in
+                    Section("\(group.id)（\(group.parcels.count)）") {
+                        parcelRows(group.parcels)
                     }
                 }
+            } else {
+                Section("\(title)（\(items.count)）") {
+                    parcelRows(items)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func parcelRows(_ items: [ParcelItem]) -> some View {
+        ForEach(items) { pkg in
+            if selecting {
+                selectionRow(pkg.mailNo) { ParcelSummaryRow(parcel: pkg, note: note(for: pkg.mailNo)) }
+            } else {
+                NavigationLink(value: pkg) { ParcelSummaryRow(parcel: pkg, note: note(for: pkg.mailNo)) }
+                    .contextMenu {
+                        Button {
+                            selecting = true
+                            selection.add([pkg.mailNo])
+                        } label: { Label("多选运单号", systemImage: "checkmark.circle") }
+                        Button { editNote(pkg.mailNo) } label: {
+                            Label("编辑备注", systemImage: "square.and.pencil")
+                        }
+                        .disabled(store.accountScope.isEmpty)
+                        ParcelCopyMenu(parcel: pkg)
+                        if pkg.isSigned {
+                            Button {
+                                hiddenRaw = hiddenSet.union([pkg.mailNo]).sorted().joined(separator: ",")
+                            } label: { Label("归档隐藏", systemImage: "archivebox") }
+                        }
+                    }
             }
         }
     }

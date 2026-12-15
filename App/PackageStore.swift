@@ -33,6 +33,7 @@ final class PackageStore: ObservableObject {
 
     @Published private(set) var accountStates: [Channel: AccountSyncState] = [:]
     @Published private(set) var accountStatusLoaded = false
+    @Published private(set) var accountScope = ""
     private static var generation = 0
 
     func reloadAccountStates() async {
@@ -41,6 +42,7 @@ final class PackageStore: ObservableObject {
             accountStates = Dictionary(uniqueKeysWithValues: Channel.allCases.map { channel in
                 (channel, SessionLedger.state(channel.rawValue, identity: keys[channel]))
             })
+            accountScope = keys.isEmpty ? "" : TokenStore.digest(keys.sorted { $0.key.rawValue < $1.key.rawValue }.map { $0.key.rawValue + ":" + $0.value }.joined(separator: "|"))
             accountStatusLoaded = true
             needsLogin = keys.isEmpty
         } catch {
