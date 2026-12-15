@@ -74,7 +74,10 @@ struct AccountsView: View {
                             Spacer()
                             if store.isLoading { ProgressView() }
                             else if store.accountStates.values.contains(where: { $0.canSync }) {
-                                Button("同步") { Task { await store.refresh() } }
+                                Menu {
+                                    Button("同步全部账号") { Task { await store.refresh() } }
+                                    Button("完整同步（180 天）") { Task { await store.refresh(full: true) } }
+                                } label: { Text("同步") }
                                     .font(.subheadline.weight(.semibold))
                                     .frame(minHeight: 44)
                             }
@@ -177,6 +180,10 @@ struct AccountsView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title).font(.headline)
                     Text(subtitle).font(.footnote).foregroundStyle(.secondary)
+                    if state?.hasCredentials == true, let date = store.lastSync(channel) {
+                        Text("同步：" + date.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
                     if state?.hasCredentials == true, phone.count >= 7 {
                         Text(String(phone.prefix(3)) + "****" + String(phone.suffix(4)))
                             .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
@@ -204,6 +211,13 @@ struct AccountsView: View {
                         .font(.subheadline)
                         .buttonStyle(.borderless)
                         .frame(minHeight: 44)
+                }
+                if state?.canSync == true {
+                    Button {
+                        Task { await store.refresh(channel: channel) }
+                    } label: { Image(systemName: "arrow.clockwise") }
+                    .accessibilityLabel("仅同步" + channel.title)
+                    .disabled(store.isLoading)
                 }
                 Button(state?.hasCredentials == true ? "重新登录" : "登录", action: login)
                     .font(.subheadline.weight(.semibold))

@@ -140,19 +140,28 @@ final class PackageStore: ObservableObject {
         case skipped
     }
 
-    private static func fetch(_ channel: Channel, enabled: Bool) async throws -> Outcome {
-        guard enabled else { return .skipped }
+    private static func fetch(_ channel: Channel, days: Int) async throws -> Outcome {
         do {
             try Task.checkCancellation()
-            let items: [ParcelItem]
-            switch channel {
-            case .cainiao: items = try await MtopClient.shared.packages()
-            case .zto:
-                let result = try await ZTOClient.shared.parcels()
-                items = result.receive + result.sent
-            case .yto:
-                let result = try await YTOClient.shared.parcels()
-                items = result.receive + result.sent
+            let items = try await withThrowingTaskGroup(of: [ParcelItem].self) { group in
+                group.addTask {
+                    switch channel {
+                    case .cainiao: return try await MtopClient.shared.packages()
+                    case .zto:
+                        let result = try await ZTOClient.shared.parcels(days: days)
+                        return result.receive + result.sent
+                    case .yto:
+                        let result = try await YTOClient.shared.parcels()
+                        return result.receive + result.sent
+                    }
+                }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: 90_000_000_000)
+                    throw MtopError.api("渠道同步超时")
+                }
+                defer { group.cancelAll() }
+                guard let result = try await group.next() else { throw MtopError.badResponse }
+                return result
             }
             try Task.checkCancellation()
             return .success(items)
@@ -175,50 +184,60 @@ final class PackageStore: ObservableObject {
 
     /// Independent channels overlap network waits; each channel retains ordered pagination.
     /// Never split an old merged record back into channels (metadata may belong to another account).
-    static func fetchMerged() async throws -> FetchResult {
+    static func fetchMerged(only: Channel? = nil, forceFull: Bool = false,
+                            onProgress: ((FetchResult) -> Void)? = nil) async throws -> FetchResult {
         try Task.checkCancellation()
         let keys = try await identities()
         let startedGeneration = generation
-        try Task.checkCancellation()
-        guard !keys.isEmpty else { throw MtopError.noLogin }
         try reconcile(keys)
-        let previous = snapshot().channels
-        let eligible = Set(keys.keys.filter { channel in
-            SessionLedger.state(channel.rawValue, identity: keys[channel]).canSync
-        })
+        guard !keys.isEmpty else { throw MtopError.noLogin }
+        var channels = snapshot().channels
+        let eligible = Channel.allCases.filter { channel in
+            (only == nil || channel == only) && SessionLedger.state(channel.rawValue, identity: keys[channel]).canSync
+        }
         guard !eligible.isEmpty else { throw MtopError.sessionExpired }
-        async let cainiao = fetch(.cainiao, enabled: eligible.contains(.cainiao))
-        async let zto = fetch(.zto, enabled: eligible.contains(.zto))
-        async let yto = fetch(.yto, enabled: eligible.contains(.yto))
-        let outcomes: [(Channel, Outcome)] = try await [(.cainiao, cainiao), (.zto, zto), (.yto, yto)]
-        try Task.checkCancellation()
-        let current = try await identities()
-        try Task.checkCancellation()
-        guard current == keys, startedGeneration == generation else { throw MtopError.api("账号已变更，请重新同步") }
-        var channels: [String: ChannelSnapshot] = [:]
+        let windows = Dictionary(uniqueKeysWithValues: eligible.map { channel in
+            (channel, channel == .zto ? SyncWindowPolicy.days(previous: channels[channel.rawValue], now: Date(), forceFull: forceFull) : 180)
+        })
         var errors: [String] = []
         var succeeded = 0
-        for (channel, outcome) in outcomes {
-            guard let key = keys[channel] else { continue }
-            switch outcome {
-            case .success(let items):
-                SessionLedger.record(channel.rawValue, identity: key, state: .verified)
-                channels[channel.rawValue] = ChannelSnapshot(identity: key, packages: items, updatedAt: Date())
-                succeeded += 1
-            case .failed(let message, let login):
-                SessionLedger.record(channel.rawValue, identity: key, state: login ? .expired : .failed)
-                if !login { errors.append(message) }
-                if let old = previous[channel.rawValue], old.identity == key { channels[channel.rawValue] = old }
-            case .skipped:
-                if let old = previous[channel.rawValue], old.identity == key { channels[channel.rawValue] = old }
+        try await withThrowingTaskGroup(of: (Channel, Outcome).self) { group in
+            for channel in eligible {
+                let days = windows[channel] ?? 180
+                group.addTask { (channel, try await fetch(channel, days: days)) }
+            }
+            while let (channel, outcome) = try await group.next() {
+                try Task.checkCancellation()
+                let current = try await identities()
+                guard current == keys, generation == startedGeneration else {
+                    group.cancelAll()
+                    throw MtopError.api("账号已变更，请重新同步")
+                }
+                guard let identity = keys[channel] else { continue }
+                switch outcome {
+                case .success(let items):
+                    let old = channels[channel.rawValue]
+                    let full = (windows[channel] ?? 180) == 180
+                    let merged = SyncWindowPolicy.merging(previous: old?.packages ?? [], fresh: items, full: full)
+                    channels[channel.rawValue] = ChannelSnapshot(identity: identity, packages: merged,
+                        updatedAt: Date(), fullSyncAt: full ? Date() : old?.fullSyncAt)
+                    let prior = snapshot()
+                    try saveSnapshot(channels, date: Date())
+                    SessionLedger.record(channel.rawValue, identity: identity, state: .verified)
+                    if prior.channels[channel.rawValue] != nil { notify(old: merge(prior.channels), new: merge(channels)) }
+                    succeeded += 1
+                case .failed(let message, let login):
+                    SessionLedger.record(channel.rawValue, identity: identity, state: login ? .expired : .failed)
+                    if !login { errors.append(message) }
+                case .skipped: break
+                }
+                onProgress?(FetchResult(packages: merge(channels), errors: errors))
             }
         }
         guard succeeded > 0 else {
             if errors.isEmpty { throw MtopError.sessionExpired }
             throw MtopError.api(errors.joined(separator: "\n"))
         }
-        try Task.checkCancellation()
-        try saveSnapshot(channels, date: Date())
         return FetchResult(packages: merge(channels), errors: errors)
     }
 
@@ -230,11 +249,8 @@ final class PackageStore: ObservableObject {
         do {
             let keys = try await identities()
             try reconcile(keys)
-            let hadCache = cacheDate != nil
-            let old = loadCache()
-            let fresh = try await fetchMerged().packages
+            _ = try await fetchMerged()
             try Task.checkCancellation()
-            if hadCache { notify(old: old, new: fresh) }
             return true
         } catch {
             return false
@@ -263,11 +279,26 @@ final class PackageStore: ObservableObject {
         }
     }
 
+    func restoreSnapshot() async {
+        do {
+            let keys = try await Self.identities()
+            try Self.reconcile(keys)
+            packages = Self.loadCache()
+            lastUpdated = Self.cacheDate
+            await reloadAccountStates()
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func lastSync(_ channel: Channel) -> Date? {
+        Self.snapshot().channels[channel.rawValue]?.updatedAt
+    }
+
     init() {
         // Do not expose a previous account's cache before resolving current credentials.
     }
 
-    func refresh() async {
+    func refresh(channel: Channel? = nil, full: Bool = false) async {
+        guard !isLoading, !Self.syncInProgress else { return }
         do {
             let keys = try await Self.identities()
             try Self.reconcile(keys)
@@ -279,7 +310,7 @@ final class PackageStore: ObservableObject {
             return
         }
         await reloadAccountStates()
-        guard accountStates.values.contains(where: { $0.canSync }) else {
+        guard accountStates.contains(where: { (channel == nil || $0.key == channel) && $0.value.canSync }) else {
             errorMessage = nil
             return
         }
@@ -291,11 +322,12 @@ final class PackageStore: ObservableObject {
             Self.syncInProgress = false
         }
         do {
-            let hadCache = Self.cacheDate != nil
-            let old = Self.loadCache()
-            let result = try await Self.fetchMerged()
+            let result = try await Self.fetchMerged(only: channel, forceFull: full) { progress in
+                self.packages = progress.packages
+                self.errorMessage = progress.errors.isEmpty ? nil : progress.errors.joined(separator: "\n")
+                self.lastUpdated = Self.cacheDate
+            }
             try Task.checkCancellation()
-            if hadCache { Self.notify(old: old, new: result.packages) }
             packages = result.packages
             errorMessage = result.errors.isEmpty ? nil : result.errors.joined(separator: "\n")
             lastUpdated = Self.cacheDate ?? Date()

@@ -84,10 +84,48 @@ struct ChannelSnapshot: Codable {
     let identity: String
     let packages: [ParcelItem]
     var updatedAt: Date? = nil
+    var fullSyncAt: Date? = nil
 }
 
 enum AccountCachePolicy {
     static func matching(_ snapshots: [String: ChannelSnapshot], identities: [String: String]) -> [String: ChannelSnapshot] {
         snapshots.filter { identities[$0.key] == $0.value.identity }
     }
+}
+
+
+enum SyncWindowPolicy {
+    static func days(previous: ChannelSnapshot?, now: Date, forceFull: Bool) -> Int {
+        guard !forceFull, let previous, let full = previous.fullSyncAt,
+              now.timeIntervalSince(full) >= 0, now.timeIntervalSince(full) < 24 * 3600,
+              previous.packages.allSatisfy({ $0.isSigned }) else { return 180 }
+        return 30
+    }
+    static func merging(previous: [ParcelItem], fresh: [ParcelItem], full: Bool) -> [ParcelItem] {
+        if full { return fresh }
+        let updated = Set(fresh.map { $0.id.uppercased() })
+        return fresh + previous.filter { !updated.contains($0.id.uppercased()) }
+    }
+}
+
+struct ExpiringCache<Value> {
+    private struct Entry { let value: Value; let date: Date }
+    private var entries: [String: Entry] = [:]
+    var ttl: TimeInterval = 300
+    var limit = 100
+    mutating func value(for key: String, now: Date = Date()) -> Value? {
+        guard let entry = entries[key] else { return nil }
+        guard now.timeIntervalSince(entry.date) >= 0, now.timeIntervalSince(entry.date) < ttl else {
+            entries.removeValue(forKey: key)
+            return nil
+        }
+        return entry.value
+    }
+    mutating func insert(_ value: Value, for key: String, now: Date = Date()) {
+        entries[key] = Entry(value: value, date: now)
+        if entries.count > limit, let oldest = entries.min(by: { $0.value.date < $1.value.date })?.key {
+            entries.removeValue(forKey: oldest)
+        }
+    }
+    mutating func clear() { entries.removeAll() }
 }

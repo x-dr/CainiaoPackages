@@ -7,6 +7,7 @@ import CryptoKit
 actor MtopClient {
     static let shared = MtopClient()
     private let appKey = "12574478"
+    private var traceCache = ExpiringCache<(company: String, status: String, nodes: [TraceNode])>()
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpCookieStorage = nil
@@ -31,6 +32,7 @@ actor MtopClient {
             }
         }
         SessionLedger.reset("cainiao")
+        traceCache.clear()
     }
 
     private func taobaoCookies() async -> [HTTPCookie] {
@@ -210,7 +212,19 @@ actor MtopClient {
         try await traceDetailed(mailNo: mailNo).nodes
     }
 
-    func traceDetailed(mailNo: String) async throws
+    func traceDetailed(mailNo: String, force: Bool = false) async throws
+        -> (company: String, status: String, nodes: [TraceNode]) {
+        guard let identity = await accountIdentity() else { throw MtopError.noLogin }
+        let key = identity + ":" + mailNo.uppercased()
+        if !force, let cached = traceCache.value(for: key) { return cached }
+        let result = try await fetchTrace(mailNo: mailNo)
+        try Task.checkCancellation()
+        guard await accountIdentity() == identity else { throw MtopError.sessionExpired }
+        if !result.nodes.isEmpty { traceCache.insert(result, for: key) }
+        return result
+    }
+
+    private func fetchTrace(mailNo: String) async throws
         -> (company: String, status: String, nodes: [TraceNode]) {
         let primary = try await mtop(
             "mtop.cainiao.logisticsdetail.packages.pid.orderCode.mailNo.get",

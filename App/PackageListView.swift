@@ -3,6 +3,7 @@ import UIKit
 
 struct PackageListView: View {
     @StateObject private var store = PackageStore()
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showLogin = false
     @State private var loginChannel: PackageStore.Channel?
     @State private var search = ""
@@ -366,6 +367,9 @@ struct PackageListView: View {
         }
         // This task belongs to the navigation container, not a pushed-away List.
         .task { await store.refresh() }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { Task { await store.restoreSnapshot() } }
+        }
     }
 
     private var selectionBar: some View {

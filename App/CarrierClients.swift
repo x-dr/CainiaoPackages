@@ -155,12 +155,7 @@ actor ZTOClient {
         if withToken {
             let token = try TokenStore.read(key: "ztoToken")
             guard !token.isEmpty else { throw CarrierError.notLoggedIn("中通") }
-            guard SessionLedger.state("zto", identity: TokenStore.digest(token)).canSync else {
-            if let token = req.value(forHTTPHeaderField: "x-token"), token == Self.token {
-                SessionLedger.record("zto", identity: TokenStore.digest(token), state: .expired)
-            }
-            throw CarrierError.sessionExpired("中通")
-        }
+            guard SessionLedger.state("zto", identity: TokenStore.digest(token)).canSync else { throw CarrierError.sessionExpired("中通") }
             req.setValue(token, forHTTPHeaderField: "x-token")
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -222,7 +217,8 @@ actor ZTOClient {
 
     /// 收件 + 寄件：服务端限制单窗口时间跨度 ≤90 天（E0100），
     /// 按 60 天一段 × 3 段连续窗口拉取（覆盖近 180 天），段内分页，段间按运单号去重。
-    func parcels() async throws -> (receive: [ParcelItem], sent: [ParcelItem]) {
+    func parcels(days: Int = 180) async throws -> (receive: [ParcelItem], sent: [ParcelItem]) {
+        let days = max(1, min(180, days))
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
         fmt.locale = Locale(identifier: "en_US_POSIX")
@@ -230,8 +226,8 @@ actor ZTOClient {
         let now = Date()
         let day: TimeInterval = 24 * 3600
         // [近60天, 60~120天, 120~180天]，边界首尾相接不重不漏（重复件靠去重兜底）
-        let windows: [(start: Date, end: Date)] = (0..<3).map { i in
-            (start: now.addingTimeInterval(-Double((i + 1) * 60) * day),
+        let windows: [(start: Date, end: Date)] = (0..<((days + 59) / 60)).map { i in
+            (start: now.addingTimeInterval(-Double(min(days, (i + 1) * 60)) * day),
              end: now.addingTimeInterval(-Double(i * 60) * day))
         }
 
