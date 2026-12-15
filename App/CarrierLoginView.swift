@@ -40,6 +40,7 @@ struct AccountsView: View {
     @State private var showYTOLogin = false
     @State private var logoutTarget: PackageStore.Channel?
     @State private var confirmLogout = false
+    @State private var logoutError: String?
 
     var body: some View {
         NavigationStack {
@@ -55,7 +56,7 @@ struct AccountsView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         accountRow(.cainiao, title: "淘宝 / 菜鸟", subtitle: "收件 · 亲友件",
                                    symbol: "bag.fill", color: .orange, phone: "",
-                                   login: { showTaobao = true })
+                                   login: { showTaobao = true }, logout: { requestLogout(.cainiao) })
                         Divider().padding(.leading, 66)
                         accountRow(.zto, title: "中通快递", subtitle: "收件 · 寄件 · 亲友件",
                                    symbol: "shippingbox.fill", color: .blue, phone: ZTOClient.phone,
@@ -123,17 +124,24 @@ struct AccountsView: View {
                 Button("取消", role: .cancel) { logoutTarget = nil }
                 Button("退出登录", role: .destructive) {
                     guard let target = logoutTarget else { return }
-                    switch target {
-                    case .zto: ZTOClient.logout()
-                    case .yto: YTOClient.logout()
-                    case .cainiao: return
-                    }
                     logoutTarget = nil
-                    changed(target)
+                    Task {
+                        do {
+                            switch target {
+                            case .zto: try ZTOClient.logout()
+                            case .yto: try YTOClient.logout()
+                            case .cainiao: await MtopClient.shared.logout()
+                            }
+                            await store.accountDidChange(target)
+                        } catch { logoutError = error.localizedDescription }
+                    }
                 }
             } message: {
-                Text("退出后将停止同步\(logoutTarget?.title ?? "")账号。")
+                Text("退出后将停止同步\(logoutTarget?.title ?? "")账号，并清除该账号的本地包裹缓存。")
             }
+            .alert("退出失败", isPresented: Binding(get: { logoutError != nil }, set: { if !$0 { logoutError = nil } })) {
+                Button("确定", role: .cancel) { logoutError = nil }
+            } message: { Text(logoutError ?? "") }
         }
     }
 
@@ -294,17 +302,22 @@ struct ZTOLoginView: View {
     private func harvestCookie() async {
         let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
         let token = cookies.first {
-            $0.name == "OFFICIAL_TOKEN" && $0.domain.contains("zto.com") && !$0.value.isEmpty
+            $0.name == "OFFICIAL_TOKEN" && ($0.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased() == "zto.com" || $0.domain.lowercased().hasSuffix(".zto.com")) && !$0.value.isEmpty
         }?.value ?? ""
         if token.isEmpty {
             error = "没取到中通登录态：请确认已在官网页面登录成功（能看到「我的快递」）再点完成。"
             showWeb = false
             return
         }
-        ZTOClient.saveToken(token, phone: PhoneInput.normalizePhone(phone))
-        showWeb = false
-        dismiss()
-        onDone()
+        do {
+            try ZTOClient.saveToken(token, phone: PhoneInput.normalizePhone(phone))
+            showWeb = false
+            dismiss()
+            onDone()
+        } catch {
+            self.error = error.localizedDescription
+            showWeb = false
+        }
     }
 }
 

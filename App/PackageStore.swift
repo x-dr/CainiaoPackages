@@ -13,23 +13,15 @@ final class PackageStore: ObservableObject {
     // 前台和后台共用同步门禁，防止旧请求覆盖新缓存或重复通知。
     private static var syncInProgress = false
 
-    private static var cacheDate: Date? {
+    private static var legacyCacheDate: Date? {
         (try? FileManager.default.attributesOfItem(atPath: cacheURL.path))?[.modificationDate] as? Date
     }
+    private static var cacheDate: Date? { snapshot().updatedAt }
     static var cacheURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("packages-cache.json")
     }
-    static func loadCache() -> [ParcelItem] {
-        guard let data = try? Data(contentsOf: cacheURL),
-              let cached = try? JSONDecoder().decode([ParcelItem].self, from: data)
-        else { return [] }
-        return cached
-    }
-    static func saveCache(_ list: [ParcelItem]) throws {
-        let data = try JSONEncoder().encode(list)
-        try data.write(to: cacheURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-    }
+    static func loadCache() -> [ParcelItem] { merge(snapshot().channels) }
 
     enum Channel: String, CaseIterable, Codable, Identifiable {
         var id: String { rawValue }
@@ -41,70 +33,98 @@ final class PackageStore: ObservableObject {
 
     @Published private(set) var accountStates: [Channel: AccountSyncState] = [:]
     @Published private(set) var accountStatusLoaded = false
-    private static var accountChecks: [Channel: (identity: String, state: AccountSyncState)] = [:]
+    private static var generation = 0
 
     func reloadAccountStates() async {
-        let keys = await Self.identities()
-        accountStates = Dictionary(uniqueKeysWithValues: Channel.allCases.map { channel in
-            let check = Self.accountChecks[channel]
-            return (channel, AccountSyncState.resolve(identity: keys[channel],
-                checkedIdentity: check?.identity, result: check?.state))
-        })
-        accountStatusLoaded = true
-        needsLogin = keys.isEmpty
+        do {
+            let keys = try await Self.identities()
+            accountStates = Dictionary(uniqueKeysWithValues: Channel.allCases.map { channel in
+                (channel, SessionLedger.state(channel.rawValue, identity: keys[channel]))
+            })
+            accountStatusLoaded = true
+            needsLogin = keys.isEmpty
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     var hasAccount: Bool { accountStates.values.contains { $0.hasCredentials } }
     var expiredChannels: [Channel] { Channel.allCases.filter { accountStates[$0] == .expired } }
 
     func accountDidChange(_ channel: Channel) async {
-        Self.accountChecks.removeValue(forKey: channel)
+        Self.generation += 1
+        SessionLedger.reset(channel.rawValue)
+        do {
+            let keys = try await Self.identities()
+            try Self.reconcile(keys)
+            packages = Self.loadCache()
+            lastUpdated = Self.cacheDate
+        } catch {
+            packages = []
+            errorMessage = error.localizedDescription
+        }
         await reloadAccountStates()
-        // The active sync has its own identity guard. Wait for it to finish
-        // before requesting the new session's snapshot.
         while Self.syncInProgress {
             do { try await Task.sleep(nanoseconds: 150_000_000) }
             catch { return }
         }
-        Self.accountChecks.removeValue(forKey: channel)
         await refresh()
-    }
-
-    private struct ChannelCache: Codable {
-        let identity: String
-        let packages: [ParcelItem]
     }
 
     private static var channelCacheURL: URL {
         cacheURL.deletingLastPathComponent().appendingPathComponent("packages-channels-v1.json")
     }
-
-    private static func loadChannels() -> [Channel: ChannelCache] {
-        guard let data = try? Data(contentsOf: channelCacheURL),
-              let cache = try? JSONDecoder().decode([Channel: ChannelCache].self, from: data) else { return [:] }
-        return cache
+    private static var snapshotURL: URL {
+        cacheURL.deletingLastPathComponent().appendingPathComponent("packages-snapshot-v2.json")
     }
-
-    private static func saveChannels(_ channels: [Channel: ChannelCache]) throws {
-        try JSONEncoder().encode(channels).write(to: channelCacheURL,
-            options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    private struct Snapshot: Codable {
+        let channels: [String: ChannelSnapshot]
+        let updatedAt: Date?
     }
-
-    private static func digest(_ value: String) -> String {
-        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    private static func snapshot() -> Snapshot {
+        if let data = try? Data(contentsOf: snapshotURL),
+           let value = try? JSONDecoder().decode(Snapshot.self, from: data) { return value }
+        // Old channel dictionary has enum keys encoded as alternating key/value array.
+        // Only identity-bound legacy channels may be migrated.
+        if let data = try? Data(contentsOf: channelCacheURL),
+           let old = try? JSONDecoder().decode([Channel: ChannelSnapshot].self, from: data) {
+            return Snapshot(channels: Dictionary(uniqueKeysWithValues: old.map { ($0.key.rawValue, $0.value) }),
+                            updatedAt: legacyCacheDate)
+        }
+        return Snapshot(channels: [:], updatedAt: nil)
     }
-
-    private static func identities() async -> [Channel: String] {
+    private static func saveSnapshot(_ channels: [String: ChannelSnapshot], date: Date?) throws {
+        try JSONEncoder().encode(Snapshot(channels: channels, updatedAt: date)).write(
+            to: snapshotURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        // Only remove legacy files after the new authoritative snapshot is durable.
+        try? FileManager.default.removeItem(at: channelCacheURL)
+        try? FileManager.default.removeItem(at: cacheURL)
+    }
+    private static func merge(_ channels: [String: ChannelSnapshot]) -> [ParcelItem] {
+        let ca = channels[Channel.cainiao.rawValue]?.packages ?? []
+        let carrier = (channels[Channel.zto.rawValue]?.packages ?? []) + (channels[Channel.yto.rawValue]?.packages ?? [])
+        let received = ParcelMerger.merge(cainiao: ca.filter { $0.isSentParcel != true },
+                                           carriers: carrier.filter { $0.isSentParcel != true })
+        var sentSeen = Set<String>()
+        let sent = (ca + carrier).filter { $0.isSentParcel == true && sentSeen.insert($0.mailNo.uppercased()).inserted }
+        return received + sent
+    }
+    private static func reconcile(_ keys: [Channel: String]) throws {
+        let previous = snapshot()
+        let identities = Dictionary(uniqueKeysWithValues: keys.map { ($0.key.rawValue, $0.value) })
+        let matching = AccountCachePolicy.matching(previous.channels, identities: identities)
+        if matching.count != previous.channels.count || !FileManager.default.fileExists(atPath: snapshotURL.path) {
+            try saveSnapshot(matching, date: matching.isEmpty ? nil : previous.updatedAt)
+        }
+    }
+    private static func identities() async throws -> [Channel: String] {
         var keys: [Channel: String] = [:]
         keys[.cainiao] = await MtopClient.shared.accountIdentity()
-        if ZTOClient.isLoggedIn {
-            // 中通 token 不在普通同步中轮换；绑定 token 可避免账号切换串缓存。
-            keys[.zto] = digest(ZTOClient.token)
-        }
-        if YTOClient.isLoggedIn {
-            // 圆通普通请求可能续签 token，使用登录时保存的手机号作为账号标识。
-            let phone = YTOClient.phone
-            keys[.yto] = digest(phone.isEmpty ? YTOClient.token : phone)
+        let zto = try TokenStore.read(key: "ztoToken")
+        if !zto.isEmpty { keys[.zto] = TokenStore.digest(zto) }
+        let yto = try TokenStore.read(key: "ytoToken")
+        if !yto.isEmpty {
+            keys[.yto] = TokenStore.digest(YTOClient.phone.isEmpty ? yto : YTOClient.phone)
         }
         return keys
     }
@@ -157,14 +177,14 @@ final class PackageStore: ObservableObject {
     /// Never split an old merged record back into channels (metadata may belong to another account).
     static func fetchMerged() async throws -> FetchResult {
         try Task.checkCancellation()
-        let keys = await identities()
+        let keys = try await identities()
+        let startedGeneration = generation
         try Task.checkCancellation()
         guard !keys.isEmpty else { throw MtopError.noLogin }
-        let previous = loadChannels()
+        try reconcile(keys)
+        let previous = snapshot().channels
         let eligible = Set(keys.keys.filter { channel in
-            let check = accountChecks[channel]
-            return AccountSyncState.resolve(identity: keys[channel],
-                checkedIdentity: check?.identity, result: check?.state).canSync
+            SessionLedger.state(channel.rawValue, identity: keys[channel]).canSync
         })
         guard !eligible.isEmpty else { throw MtopError.sessionExpired }
         async let cainiao = fetch(.cainiao, enabled: eligible.contains(.cainiao))
@@ -172,47 +192,34 @@ final class PackageStore: ObservableObject {
         async let yto = fetch(.yto, enabled: eligible.contains(.yto))
         let outcomes: [(Channel, Outcome)] = try await [(.cainiao, cainiao), (.zto, zto), (.yto, yto)]
         try Task.checkCancellation()
-        let current = await identities()
+        let current = try await identities()
         try Task.checkCancellation()
-        guard current == keys else { throw MtopError.api("账号已变更，请重新同步") }
-        var channels: [Channel: ChannelCache] = [:]
+        guard current == keys, startedGeneration == generation else { throw MtopError.api("账号已变更，请重新同步") }
+        var channels: [String: ChannelSnapshot] = [:]
         var errors: [String] = []
         var succeeded = 0
         for (channel, outcome) in outcomes {
             guard let key = keys[channel] else { continue }
             switch outcome {
             case .success(let items):
-                accountChecks[channel] = (key, .verified)
-                channels[channel] = ChannelCache(identity: key, packages: items)
+                SessionLedger.record(channel.rawValue, identity: key, state: .verified)
+                channels[channel.rawValue] = ChannelSnapshot(identity: key, packages: items, updatedAt: Date())
                 succeeded += 1
             case .failed(let message, let login):
-                accountChecks[channel] = (key, login ? .expired : .failed)
+                SessionLedger.record(channel.rawValue, identity: key, state: login ? .expired : .failed)
                 if !login { errors.append(message) }
-                if let old = previous[channel], old.identity == key { channels[channel] = old }
+                if let old = previous[channel.rawValue], old.identity == key { channels[channel.rawValue] = old }
             case .skipped:
-                if let old = previous[channel], old.identity == key { channels[channel] = old }
+                if let old = previous[channel.rawValue], old.identity == key { channels[channel.rawValue] = old }
             }
         }
         guard succeeded > 0 else {
             if errors.isEmpty { throw MtopError.sessionExpired }
             throw MtopError.api(errors.joined(separator: "\n"))
         }
-        // On first upgrade, the legacy merged cache has no verifiable per-channel identity.
-        // If an enabled channel fails before its first new snapshot, keep the old aggregate.
-        if channels.count < keys.count, previous.isEmpty, !loadCache().isEmpty {
-            throw MtopError.api((errors + ["首次升级同步未完整完成，保留旧缓存"]).joined(separator: "\n"))
-        }
-        let ca = channels[.cainiao]?.packages ?? []
-        let carrier = (channels[.zto]?.packages ?? []) + (channels[.yto]?.packages ?? [])
-        let received = ParcelMerger.merge(cainiao: ca.filter { $0.isSentParcel != true },
-                                          carriers: carrier.filter { $0.isSentParcel != true })
-        var sentSeen = Set<String>()
-        let sent = (ca + carrier).filter {
-            $0.isSentParcel == true && sentSeen.insert($0.mailNo.uppercased()).inserted
-        }
         try Task.checkCancellation()
-        try saveChannels(channels)
-        return FetchResult(packages: received + sent, errors: errors)
+        try saveSnapshot(channels, date: Date())
+        return FetchResult(packages: merge(channels), errors: errors)
     }
 
     /// 后台检查：拉最新列表，和缓存对比，新到站发通知。
@@ -221,11 +228,12 @@ final class PackageStore: ObservableObject {
         syncInProgress = true
         defer { syncInProgress = false }
         do {
+            let keys = try await identities()
+            try reconcile(keys)
             let hadCache = cacheDate != nil
             let old = loadCache()
             let fresh = try await fetchMerged().packages
             try Task.checkCancellation()
-            try saveCache(fresh)
             if hadCache { notify(old: old, new: fresh) }
             return true
         } catch {
@@ -256,11 +264,20 @@ final class PackageStore: ObservableObject {
     }
 
     init() {
-        packages = Self.loadCache()
-        lastUpdated = Self.cacheDate
+        // Do not expose a previous account's cache before resolving current credentials.
     }
 
     func refresh() async {
+        do {
+            let keys = try await Self.identities()
+            try Self.reconcile(keys)
+            packages = Self.loadCache()
+            lastUpdated = Self.cacheDate
+        } catch {
+            packages = []
+            errorMessage = error.localizedDescription
+            return
+        }
         await reloadAccountStates()
         guard accountStates.values.contains(where: { $0.canSync }) else {
             errorMessage = nil
@@ -278,7 +295,6 @@ final class PackageStore: ObservableObject {
             let old = Self.loadCache()
             let result = try await Self.fetchMerged()
             try Task.checkCancellation()
-            try Self.saveCache(result.packages)
             if hadCache { Self.notify(old: old, new: result.packages) }
             packages = result.packages
             errorMessage = result.errors.isEmpty ? nil : result.errors.joined(separator: "\n")

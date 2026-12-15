@@ -18,6 +18,7 @@ struct LoginView: View {
                     }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("登录完成") {
+                            SessionLedger.reset("cainiao")
                             dismiss()
                             onDone()
                         }

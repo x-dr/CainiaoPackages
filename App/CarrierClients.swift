@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Security
 
 /// 中通 / 圆通官网通道客户端（逆向结论见仓库外 zto_re / yto_re 报告）。
@@ -24,35 +25,47 @@ enum CarrierError: LocalizedError {
 // MARK: - Keychain
 
 enum TokenStore {
-    static func save(_ value: String, key: String) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: key,
-        ]
-        SecItemDelete(query as CFDictionary)
-        guard !value.isEmpty else { return }
-        var add = query
-        add[kSecValueData as String] = Data(value.utf8)
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        SecItemAdd(add as CFDictionary, nil)
+    private static let lock = NSLock()
+    private static func query(_ key: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: key]
     }
-
-    static func load(key: String) -> String {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: key,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
+    static func save(_ value: String, key: String) throws {
+        guard !value.isEmpty else { throw CarrierError.api("登录凭据为空") }
+        lock.lock(); defer { lock.unlock() }
+        let q = query(key)
+        let attributes: [String: Any] = [kSecValueData as String: Data(value.utf8)]
+        var result = SecItemUpdate(q as CFDictionary, attributes as CFDictionary)
+        if result == errSecItemNotFound {
+            var add = q
+            add[kSecValueData as String] = Data(value.utf8)
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            result = SecItemAdd(add as CFDictionary, nil)
+        }
+        guard result == errSecSuccess else { throw CarrierError.api("无法保存登录凭据（Keychain \(result)）") }
+    }
+    static func read(key: String) throws -> String {
+        lock.lock(); defer { lock.unlock() }
+        var q = query(key)
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let value = String(data: data, encoding: .utf8)
-        else { return "" }
+        let result = SecItemCopyMatching(q as CFDictionary, &item)
+        if result == errSecItemNotFound { return "" }
+        guard result == errSecSuccess, let data = item as? Data, let value = String(data: data, encoding: .utf8)
+        else { throw CarrierError.api("无法读取登录凭据（Keychain \(result)）") }
         return value
     }
-
-    static func clear(key: String) { save("", key: key) }
+    static func load(key: String) -> String { (try? read(key: key)) ?? "" }
+    static func clear(key: String) throws {
+        lock.lock(); defer { lock.unlock() }
+        let result = SecItemDelete(query(key) as CFDictionary)
+        guard result == errSecSuccess || result == errSecItemNotFound else {
+            throw CarrierError.api("无法清除登录凭据（Keychain \(result)）")
+        }
+    }
+    static func digest(_ value: String) -> String {
+        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
 }
 
 // MARK: - JSON 容错工具
@@ -119,14 +132,16 @@ actor ZTOClient {
         set { UserDefaults.standard.set(newValue, forKey: "ztoPhone") }
     }
 
-    static func saveToken(_ token: String, phone: String) {
-        TokenStore.save(token, key: "ztoToken")
-        if !phone.isEmpty { Self.phone = phone }
+    static func saveToken(_ token: String, phone: String) throws {
+        try TokenStore.save(token, key: "ztoToken")
+        Self.phone = phone
+        SessionLedger.reset("zto")
     }
 
-    static func logout() {
-        TokenStore.clear(key: "ztoToken")
+    static func logout() throws {
+        try TokenStore.clear(key: "ztoToken")
         phone = ""
+        SessionLedger.reset("zto")
     }
 
     private func post(_ path: String, body: [String: Any],
@@ -138,8 +153,14 @@ actor ZTOClient {
         req.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
         req.setValue("https://www.zto.com/", forHTTPHeaderField: "Referer")
         if withToken {
-            let token = Self.token
+            let token = try TokenStore.read(key: "ztoToken")
             guard !token.isEmpty else { throw CarrierError.notLoggedIn("中通") }
+            guard SessionLedger.state("zto", identity: TokenStore.digest(token)).canSync else {
+            if let token = req.value(forHTTPHeaderField: "x-token"), token == Self.token {
+                SessionLedger.record("zto", identity: TokenStore.digest(token), state: .expired)
+            }
+            throw CarrierError.sessionExpired("中通")
+        }
             req.setValue(token, forHTTPHeaderField: "x-token")
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -147,12 +168,25 @@ actor ZTOClient {
         let (data, resp) = try await readTransport(req, session: session, retry: ["/Order_GetReceiveList", "/Order_GetList", "/ec/order/queryRecieveOrderListByDc", "/ec/order/orderList"].contains(path))
         try Task.checkCancellation()
         guard let http = resp as? HTTPURLResponse else { throw CarrierError.badResponse("中通") }
-        if CarrierSessionStatus.ztoExpired(httpStatus: http.statusCode, code: "", authenticated: withToken) { throw CarrierError.sessionExpired("中通") }
+        if withToken, req.value(forHTTPHeaderField: "x-token") != Self.token {
+            throw CarrierError.api("中通账号已变更，请重新同步")
+        }
+        if CarrierSessionStatus.ztoExpired(httpStatus: http.statusCode, code: "", authenticated: withToken) {
+            if let token = req.value(forHTTPHeaderField: "x-token"), token == Self.token {
+                SessionLedger.record("zto", identity: TokenStore.digest(token), state: .expired)
+            }
+            throw CarrierError.sessionExpired("中通")
+        }
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw CarrierError.api("中通\(path) HTTP \(http.statusCode)："
                 + (String(data: data.prefix(200), encoding: .utf8) ?? ""))
         }
-        if CarrierSessionStatus.ztoExpired(httpStatus: http.statusCode, code: CarrierJSON.str(json, "statusCode", "code"), authenticated: withToken) { throw CarrierError.sessionExpired("中通") }
+        if CarrierSessionStatus.ztoExpired(httpStatus: http.statusCode, code: CarrierJSON.str(json, "statusCode", "code"), authenticated: withToken) {
+            if let token = req.value(forHTTPHeaderField: "x-token"), token == Self.token {
+                SessionLedger.record("zto", identity: TokenStore.digest(token), state: .expired)
+            }
+            throw CarrierError.sessionExpired("中通")
+        }
         let status = json["status"] as? Bool ?? true
         if !status || http.statusCode != 200 {
             let code = CarrierJSON.str(json, "statusCode", "code")
@@ -171,7 +205,7 @@ actor ZTOClient {
         guard !token.isEmpty else {
             throw CarrierError.api("中通密码登录未返回 token：\(CarrierJSON.str(json, "message"))")
         }
-        Self.saveToken(token, phone: phone)
+        try Self.saveToken(token, phone: phone)
     }
 
     func loginBySMS(phone: String, code: String) async throws {
@@ -183,7 +217,7 @@ actor ZTOClient {
         guard !token.isEmpty else {
             throw CarrierError.api("中通短信登录未返回 token：\(CarrierJSON.str(json, "message"))")
         }
-        Self.saveToken(token, phone: phone)
+        try Self.saveToken(token, phone: phone)
     }
 
     /// 收件 + 寄件：服务端限制单窗口时间跨度 ≤90 天（E0100），
@@ -319,9 +353,14 @@ actor YTOClient {
         set { UserDefaults.standard.set(newValue, forKey: "ytoPhone") }
     }
 
-    static func logout() {
-        TokenStore.clear(key: "ytoToken")
+    static func logout() throws {
+        try TokenStore.clear(key: "ytoToken")
         phone = ""
+        SessionLedger.reset("yto")
+        for cookie in HTTPCookieStorage.shared.cookies ?? [] {
+            let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            if domain == "yto.net.cn" || domain.hasSuffix(".yto.net.cn") { HTTPCookieStorage.shared.deleteCookie(cookie) }
+        }
     }
 
     private func request(_ path: String, method: String = "POST",
@@ -338,8 +377,10 @@ actor YTOClient {
         req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
         req.setValue("https://www.yto.net.cn/", forHTTPHeaderField: "Referer")
         if withToken {
-            let token = Self.token
+            let token = try TokenStore.read(key: "ytoToken")
             guard !token.isEmpty else { throw CarrierError.notLoggedIn("圆通") }
+            let identity = TokenStore.digest(Self.phone.isEmpty ? token : Self.phone)
+            guard SessionLedger.state("yto", identity: identity).canSync else { throw CarrierError.sessionExpired("圆通") }
             req.setValue(token, forHTTPHeaderField: "jwt-token")
         }
         if let body {
@@ -350,7 +391,12 @@ actor YTOClient {
         let (data, resp) = try await readTransport(req, session: session, retry: ["/Order_GetReceiveList", "/Order_GetList", "/ec/order/queryRecieveOrderListByDc", "/ec/order/orderList"].contains(path))
         try Task.checkCancellation()
         guard let http = resp as? HTTPURLResponse else { throw CarrierError.badResponse("圆通") }
-        if CarrierSessionStatus.ytoExpired(httpStatus: http.statusCode, code: "", authenticated: withToken) { throw CarrierError.sessionExpired("圆通") }
+        if CarrierSessionStatus.ytoExpired(httpStatus: http.statusCode, code: "", authenticated: withToken) {
+                if let token = req.value(forHTTPHeaderField: "jwt-token"), token == Self.token {
+                    SessionLedger.record("yto", identity: TokenStore.digest(Self.phone.isEmpty ? token : Self.phone), state: .expired)
+                }
+                throw CarrierError.sessionExpired("圆通")
+            }
         guard let json = try? JSONSerialization.jsonObject(with: data) else {
             throw CarrierError.badResponse("圆通")
         }
@@ -363,6 +409,9 @@ actor YTOClient {
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             }
             if CarrierSessionStatus.ytoExpired(httpStatus: http.statusCode, code: code, authenticated: withToken) {
+                if let token = req.value(forHTTPHeaderField: "jwt-token"), token == Self.token {
+                    SessionLedger.record("yto", identity: TokenStore.digest(Self.phone.isEmpty ? token : Self.phone), state: .expired)
+                }
                 throw CarrierError.sessionExpired("圆通")
             }
             throw CarrierError.api("圆通\(path) 返回 \(code) \(message)（HTTP \(http.statusCode)）")
@@ -373,8 +422,11 @@ actor YTOClient {
             if !okCodes.contains(code) {
                 let message = CarrierJSON.str(dict, "message", "msg")
                 if CarrierSessionStatus.ytoExpired(httpStatus: http.statusCode, code: code, authenticated: withToken) {
-                    throw CarrierError.sessionExpired("圆通")
+                if let token = req.value(forHTTPHeaderField: "jwt-token"), token == Self.token {
+                    SessionLedger.record("yto", identity: TokenStore.digest(Self.phone.isEmpty ? token : Self.phone), state: .expired)
                 }
+                throw CarrierError.sessionExpired("圆通")
+            }
                 throw CarrierError.api("圆通\(path) 返回 \(code) \(message)")
             }
         }
@@ -384,7 +436,7 @@ actor YTOClient {
                 throw CarrierError.api("圆通账号已变更，请重新同步")
             }
             if let newToken = http.value(forHTTPHeaderField: "jwt-token"), !newToken.isEmpty {
-                TokenStore.save(newToken, key: "ytoToken")
+                try TokenStore.save(newToken, key: "ytoToken")
             }
         }
         return (json, http.allHeaderFields)
@@ -435,8 +487,9 @@ actor YTOClient {
             let dict = json as? [String: Any] ?? [:]
             throw CarrierError.api("圆通短信登录未返回 token：\(CarrierJSON.str(dict, "message", "msg"))")
         }
-        TokenStore.save(token, key: "ytoToken")
+        try TokenStore.save(token, key: "ytoToken")
         Self.phone = phone
+        SessionLedger.reset("yto")
     }
 
     func parcels() async throws -> (receive: [ParcelItem], sent: [ParcelItem]) {

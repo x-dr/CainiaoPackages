@@ -22,8 +22,19 @@ actor MtopClient {
         return SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
+    func logout() async {
+        let store = await WKWebsiteDataStore.default().httpCookieStore
+        for cookie in await store.allCookies() {
+            let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            if ["taobao.com", "tmall.com", "cainiao.com", "guoguo-app.com"].contains(where: { domain == $0 || domain.hasSuffix("." + $0) }) {
+                await store.deleteCookie(cookie)
+            }
+        }
+        SessionLedger.reset("cainiao")
+    }
+
     private func taobaoCookies() async -> [HTTPCookie] {
-        let store = WKWebsiteDataStore.default().httpCookieStore
+        let store = await WKWebsiteDataStore.default().httpCookieStore
         let all = await store.allCookies()
         return all.filter { cookie in
             let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
@@ -34,7 +45,7 @@ actor MtopClient {
 
     private func absorb(_ response: HTTPURLResponse, url: URL) async {
         guard let fields = response.allHeaderFields as? [String: String] else { return }
-        let store = WKWebsiteDataStore.default().httpCookieStore
+        let store = await WKWebsiteDataStore.default().httpCookieStore
         for cookie in HTTPCookie.cookies(withResponseHeaderFields: fields, for: url) {
             await store.setCookie(cookie)
         }
@@ -53,9 +64,11 @@ actor MtopClient {
             try Task.checkCancellation()
             let cookies = await taobaoCookies()
             try Task.checkCancellation()
-            guard cookies.contains(where: { $0.name == "unb" && !$0.value.isEmpty }) else {
+            guard let account = cookies.first(where: { $0.name == "unb" && !$0.value.isEmpty })?.value else {
                 throw MtopError.noLogin
             }
+            let identity = SHA256.hash(data: Data(account.utf8)).map { String(format: "%02x", $0) }.joined()
+            guard SessionLedger.state("cainiao", identity: identity).canSync else { throw MtopError.sessionExpired }
             let token = cookies.first(where: { $0.name == "_m_h5_tk" })?
                 .value.split(separator: "_").first.map(String.init) ?? ""
             let t = String(Int64(Date().timeIntervalSince1970 * 1000))
@@ -101,6 +114,10 @@ actor MtopClient {
             guard current.first(where: { $0.name == "unb" })?.value == cookies.first(where: { $0.name == "unb" })?.value else { throw MtopError.sessionExpired }
             await absorb(http, url: comps.url!)  // token 轮换写回 WebKit 存储
             try Task.checkCancellation()
+            if http.statusCode == 401 {
+                SessionLedger.record("cainiao", identity: identity, state: .expired)
+                throw MtopError.sessionExpired
+            }
             guard (200..<300).contains(http.statusCode) else {
                 throw MtopError.api("HTTP \(http.statusCode)")
             }
@@ -110,7 +127,10 @@ actor MtopClient {
             let ret = (json["ret"] as? [String])?.first ?? ""
             lastRet = ret
             if ret.hasPrefix("SUCCESS") { return json }
-            if ret.contains("SESSION_EXPIRED") { throw MtopError.sessionExpired }
+            if ret.contains("SESSION_EXPIRED") || http.statusCode == 401 {
+                SessionLedger.record("cainiao", identity: identity, state: .expired)
+                throw MtopError.sessionExpired
+            }
             let code = ret.components(separatedBy: "::").first ?? ret
             if ["FAIL_SYS_TOKEN_EXPIRED", "FAIL_SYS_TOKEN_EMPTY", "FAIL_SYS_TOKEN_ILLEGAL", "TOKEN_EXPIRED", "TOKEN_EMPTY", "TOKEN_ILLEGAL"].contains(code) { continue }
             throw MtopError.api(ret)
