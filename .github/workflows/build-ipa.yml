@@ -19,7 +19,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  regression:
+    runs-on: ubuntu-latest
+    container: swift:6.1-jammy
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run parcel regression checks
+        run: |
+          swift --version
+          swiftc App/Models.swift App/ParcelParser.swift App/ParcelFilter.swift App/AccountSyncState.swift Tests/main.swift -o /tmp/cainiao-model-tests
+          /tmp/cainiao-model-tests
+
   build:
+    needs: regression
     runs-on: macos-15
     timeout-minutes: 30
     outputs:
@@ -29,10 +44,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Run parcel regression checks
-        run: |
-          swiftc App/Models.swift App/ParcelParser.swift App/ParcelFilter.swift App/AccountSyncState.swift Tests/main.swift -o /tmp/cainiao-model-tests
-          /tmp/cainiao-model-tests
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate project
@@ -48,6 +59,8 @@ jobs:
             CODE_SIGNING_ALLOWED=NO build
           app=build/Build/Products/Release-iphoneos/CainiaoPackages.app
           [[ -z "$(find "$app" -type d -name '*.appex' -print)" ]]
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")" == "com.example.cainiaopackages" ]]
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleDisplayName' "$app/Info.plist")" == "我的快递" ]]
           if /usr/libexec/PlistBuddy -c 'Print CainiaoAppGroup' "$app/Info.plist" >/dev/null 2>&1; then exit 1; fi
       - name: Package IPA and checksum
         id: package

@@ -180,36 +180,10 @@ actor MtopClient {
     // MARK: - 身份码
 
     /// 菜鸟驿站出库身份码。H5 入口未验证，失败时抛错由 UI 展示。
-    func identityCode() async throws -> String {
-        let json = try await mtop("mtop.cainiao.nbpickup.identitycode.get", data: [:])
-        if let code = findCode(json), !code.isEmpty { return code }
-        throw MtopError.api("身份码接口未返回可用码")
-    }
-
-    private func findCode(_ value: Any, depth: Int = 0) -> String? {
-        guard depth < 6 else { return nil }
-        if let dict = value as? [String: Any] {
-            for key in ["identityCode", "authCode", "code", "pickupCode", "qrCode", "content"] {
-                if let v = dict[key] as? String, v.count >= 4, v.count <= 64,
-                   !["success", "needSms"].contains(v.lowercased()) {
-                    return v
-                }
-            }
-            for v in dict.values {
-                if let found = findCode(v, depth: depth + 1) { return found }
-            }
-        } else if let list = value as? [Any] {
-            for v in list {
-                if let found = findCode(v, depth: depth + 1) { return found }
-            }
-        }
-        return nil
-    }
-
     // MARK: - 轨迹
 
-    func trace(mailNo: String) async throws -> [TraceNode] {
-        try await traceDetailed(mailNo: mailNo).nodes
+    func trace(mailNo: String, force: Bool = false) async throws -> [TraceNode] {
+        try await traceDetailed(mailNo: mailNo, force: force).nodes
     }
 
     func traceDetailed(mailNo: String, force: Bool = false) async throws

@@ -19,28 +19,6 @@ enum ParcelAppearance {
     }
 }
 
-struct ParcelThumbnail: View {
-    let parcel: ParcelItem
-    var size: CGFloat = 54
-
-    var body: some View {
-        let url = parcel.imageURL.isEmpty ? parcel.logoURL : parcel.imageURL
-        AsyncImage(url: URL(string: url)) { phase in
-            if let image = phase.image {
-                image.resizable().scaledToFit()
-            } else {
-                Image(systemName: "shippingbox")
-                    .font(.title3.weight(.medium))
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .frame(width: size, height: size)
-        .background(ParcelAppearance.muted, in: RoundedRectangle(cornerRadius: 12))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .accessibilityHidden(true)
-    }
-}
-
 struct ParcelBadge: View {
     let title: String
     let color: Color

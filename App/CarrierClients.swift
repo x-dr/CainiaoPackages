@@ -124,6 +124,8 @@ actor ZTOClient {
     static let shared = ZTOClient()
     private let session = carrierSession()
     private let base = "https://hdgateway.zto.com"
+    private var detailCache = ExpiringCache<(pickupCode: String, station: String, stationAddress: String, nodes: [TraceNode])>()
+    private var traceCache = ExpiringCache<[TraceNode]>()
 
     static var token: String { TokenStore.load(key: "ztoToken") }
     static var isLoggedIn: Bool { !token.isEmpty }
@@ -293,8 +295,12 @@ actor ZTOClient {
     }
 
     /// 详情：取件码/驿站 + 轨迹。
-    func detail(mailNo: String) async throws
+    func detail(mailNo: String, force: Bool = false) async throws
         -> (pickupCode: String, station: String, stationAddress: String, nodes: [TraceNode]) {
+        let token = try TokenStore.read(key: "ztoToken")
+        guard !token.isEmpty else { throw CarrierError.notLoggedIn("中通") }
+        let key = TokenStore.digest(token) + ":" + mailNo.uppercased()
+        if !force, let value = detailCache.value(for: key) { return value }
         let json = try await post("/getOrderBillDetailForPC", body: ["billCode": mailNo])
         let result = CarrierJSON.dict(json["result"])
         let info = CarrierJSON.dict(result["orderDetailInfo"])
@@ -303,13 +309,24 @@ actor ZTOClient {
         if nodes.isEmpty {
             nodes = Self.nodes(from: CarrierJSON.list(result["traces"]))
         }
-        return (CarrierJSON.cleanPickupCode(CarrierJSON.str(pick, "pickCode")),
-                CarrierJSON.str(pick, "agentName"),
-                CarrierJSON.str(pick, "agentAddress"),
-                nodes)
+        guard Self.token == token else { throw CarrierError.sessionExpired("中通") }
+        let value = (pickupCode: CarrierJSON.cleanPickupCode(CarrierJSON.str(pick, "pickCode")),
+                     station: CarrierJSON.str(pick, "agentName"),
+                     stationAddress: CarrierJSON.str(pick, "agentAddress"),
+                     nodes: nodes)
+        if !value.nodes.isEmpty || !value.pickupCode.isEmpty { detailCache.insert(value, for: key) }
+        return value
     }
 
-    func trace(mailNo: String) async throws -> [TraceNode] {
+    func trace(mailNo: String, force: Bool = false) async throws -> [TraceNode] {
+        let key = TokenStore.digest(Self.token) + ":" + mailNo.uppercased()
+        if !force, let value = traceCache.value(for: key) { return value }
+        let value = try await fetchTrace(mailNo: mailNo)
+        if !value.isEmpty { traceCache.insert(value, for: key) }
+        return value
+    }
+
+    private func fetchTrace(mailNo: String) async throws -> [TraceNode] {
         let json = try await post("/batchGetTrace",
                                   body: ["items": [["billCode": mailNo]]],
                                   withToken: false)
@@ -341,6 +358,7 @@ actor YTOClient {
     private let session = ytoCookieSession()
     private let base = "https://www.yto.net.cn"
     private var warmedUp = false
+    private var traceCache = ExpiringCache<[TraceNode]>()
 
     static var token: String { TokenStore.load(key: "ytoToken") }
     static var isLoggedIn: Bool { !token.isEmpty }
@@ -522,7 +540,15 @@ actor YTOClient {
         return (receive, sent)
     }
 
-    func trace(mailNo: String) async throws -> [TraceNode] {
+    func trace(mailNo: String, force: Bool = false) async throws -> [TraceNode] {
+        let key = TokenStore.digest(Self.token) + ":" + mailNo.uppercased()
+        if !force, let value = traceCache.value(for: key) { return value }
+        let value = try await fetchTrace(mailNo: mailNo)
+        if !value.isEmpty { traceCache.insert(value, for: key) }
+        return value
+    }
+
+    private func fetchTrace(mailNo: String) async throws -> [TraceNode] {
         let (json, _) = try await request("/ec/order/gwWaybillInfoList",
                                           body: [mailNo], withToken: false)
         var containers: [[String: Any]] = []
