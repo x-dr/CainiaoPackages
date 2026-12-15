@@ -1,4 +1,4 @@
-# 我的包裹（CainiaoPackages）
+# 我的快递（CainiaoPackages）
 
 轻量原生 iOS 快递管理工具，通过 App 内 WebKit 登录自己的淘宝账号获取菜鸟包裹，无需手动复制 Cookie 或部署服务器。
 
