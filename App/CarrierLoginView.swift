@@ -40,6 +40,9 @@ struct AccountsView: View {
     @State private var showYTOLogin = false
     @State private var logoutTarget: PackageStore.Channel?
     @State private var confirmLogout = false
+    @State private var logoutError: String?
+    @AppStorage("compactParcelRows") private var compactParcelRows = false
+    @AppStorage("groupPickupByStation") private var groupPickupByStation = false
 
     var body: some View {
         NavigationStack {
@@ -55,7 +58,7 @@ struct AccountsView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         accountRow(.cainiao, title: "淘宝 / 菜鸟", subtitle: "收件 · 亲友件",
                                    symbol: "bag.fill", color: .orange, phone: "",
-                                   login: { showTaobao = true })
+                                   login: { showTaobao = true }, logout: { requestLogout(.cainiao) })
                         Divider().padding(.leading, 66)
                         accountRow(.zto, title: "中通快递", subtitle: "收件 · 寄件 · 亲友件",
                                    symbol: "shippingbox.fill", color: .blue, phone: ZTOClient.phone,
@@ -73,7 +76,10 @@ struct AccountsView: View {
                             Spacer()
                             if store.isLoading { ProgressView() }
                             else if store.accountStates.values.contains(where: { $0.canSync }) {
-                                Button("同步") { Task { await store.refresh() } }
+                                Menu {
+                                    Button("同步全部账号") { Task { await store.refresh() } }
+                                    Button("完整同步（180 天）") { Task { await store.refresh(full: true) } }
+                                } label: { Text("同步") }
                                     .font(.subheadline.weight(.semibold))
                                     .frame(minHeight: 44)
                             }
@@ -89,6 +95,11 @@ struct AccountsView: View {
                             }
                             .font(.footnote).foregroundStyle(.secondary)
                         }
+                        Divider()
+                        Label("浏览偏好", systemImage: "list.bullet")
+                            .font(.headline)
+                        Toggle("紧凑显示已签收包裹", isOn: $compactParcelRows)
+                        Toggle("待取件按驿站分组", isOn: $groupPickupByStation)
                         Divider()
                         Label("隐私与安全", systemImage: "lock.shield")
                             .font(.headline)
@@ -123,17 +134,24 @@ struct AccountsView: View {
                 Button("取消", role: .cancel) { logoutTarget = nil }
                 Button("退出登录", role: .destructive) {
                     guard let target = logoutTarget else { return }
-                    switch target {
-                    case .zto: ZTOClient.logout()
-                    case .yto: YTOClient.logout()
-                    case .cainiao: return
-                    }
                     logoutTarget = nil
-                    changed(target)
+                    Task {
+                        do {
+                            switch target {
+                            case .zto: try ZTOClient.logout()
+                            case .yto: try YTOClient.logout()
+                            case .cainiao: await MtopClient.shared.logout()
+                            }
+                            await store.accountDidChange(target)
+                        } catch { logoutError = error.localizedDescription }
+                    }
                 }
             } message: {
-                Text("退出后将停止同步\(logoutTarget?.title ?? "")账号。")
+                Text("退出后将停止同步\(logoutTarget?.title ?? "")账号，并清除该账号的本地包裹缓存。")
             }
+            .alert("退出失败", isPresented: Binding(get: { logoutError != nil }, set: { if !$0 { logoutError = nil } })) {
+                Button("确定", role: .cancel) { logoutError = nil }
+            } message: { Text(logoutError ?? "") }
         }
     }
 
@@ -169,6 +187,10 @@ struct AccountsView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title).font(.headline)
                     Text(subtitle).font(.footnote).foregroundStyle(.secondary)
+                    if state?.hasCredentials == true, let date = store.lastSync(channel) {
+                        Text("同步：" + date.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
                     if state?.hasCredentials == true, phone.count >= 7 {
                         Text(String(phone.prefix(3)) + "****" + String(phone.suffix(4)))
                             .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
@@ -196,6 +218,13 @@ struct AccountsView: View {
                         .font(.subheadline)
                         .buttonStyle(.borderless)
                         .frame(minHeight: 44)
+                }
+                if state?.canSync == true {
+                    Button {
+                        Task { await store.refresh(channel: channel) }
+                    } label: { Image(systemName: "arrow.clockwise") }
+                    .accessibilityLabel("仅同步" + channel.title)
+                    .disabled(store.isLoading)
                 }
                 Button(state?.hasCredentials == true ? "重新登录" : "登录", action: login)
                     .font(.subheadline.weight(.semibold))
@@ -294,17 +323,22 @@ struct ZTOLoginView: View {
     private func harvestCookie() async {
         let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
         let token = cookies.first {
-            $0.name == "OFFICIAL_TOKEN" && $0.domain.contains("zto.com") && !$0.value.isEmpty
+            $0.name == "OFFICIAL_TOKEN" && ($0.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased() == "zto.com" || $0.domain.lowercased().hasSuffix(".zto.com")) && !$0.value.isEmpty
         }?.value ?? ""
         if token.isEmpty {
             error = "没取到中通登录态：请确认已在官网页面登录成功（能看到「我的快递」）再点完成。"
             showWeb = false
             return
         }
-        ZTOClient.saveToken(token, phone: PhoneInput.normalizePhone(phone))
-        showWeb = false
-        dismiss()
-        onDone()
+        do {
+            try ZTOClient.saveToken(token, phone: PhoneInput.normalizePhone(phone))
+            showWeb = false
+            dismiss()
+            onDone()
+        } catch {
+            self.error = error.localizedDescription
+            showWeb = false
+        }
     }
 }
 

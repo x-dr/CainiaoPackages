@@ -238,3 +238,42 @@ struct TrackingNumberSelection {
 
     mutating func clear() { numbers.removeAll() }
 }
+
+
+struct StationParcelGroup: Identifiable {
+    let id: String
+    let parcels: [ParcelItem]
+}
+
+enum ParcelPresentation {
+    static func stationGroups(_ parcels: [ParcelItem]) -> [StationParcelGroup] {
+        let groups = Dictionary(grouping: parcels) { item -> String in
+            let station = item.station.trimmingCharacters(in: .whitespacesAndNewlines)
+            return station.isEmpty ? "未识别驿站" : station
+        }
+        return groups.keys.sorted().map { StationParcelGroup(id: $0, parcels: groups[$0] ?? []) }
+    }
+
+    static func selectedPickupCodes(_ numbers: [String], parcels: [ParcelItem]) -> [String] {
+        let valid = parcels.filter { !$0.isSigned && $0.isSentParcel != true && !$0.pickupCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let byNumber = Dictionary(valid.map { ($0.mailNo.uppercased(), $0.pickupCode) }, uniquingKeysWith: { first, _ in first })
+        return numbers.compactMap { byNumber[$0.uppercased()] }
+    }
+
+    static func archivable(_ numbers: [String], parcels: [ParcelItem]) -> Set<String> {
+        let chosen = Set(numbers.map { $0.uppercased() })
+        return Set(parcels.filter { $0.isSigned && chosen.contains($0.mailNo.uppercased()) }.map(\.mailNo))
+    }
+}
+
+enum ParcelNotes {
+    private static let storageKey = "parcelNotes.v1"
+    static func key(scope: String, mailNo: String) -> String { scope + "|" + mailNo.uppercased() }
+    static func normalized(_ text: String) -> String {
+        String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
+    }
+    static func load() -> [String: String] {
+        UserDefaults.standard.dictionary(forKey: storageKey) as? [String: String] ?? [:]
+    }
+    static func save(_ notes: [String: String]) { UserDefaults.standard.set(notes, forKey: storageKey) }
+}
