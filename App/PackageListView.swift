@@ -181,7 +181,7 @@ struct PackageListView: View {
             .navigationDestination(for: ParcelItem.self) { pkg in
                 PackageDetailView(parcel: pkg)
             }
-            .navigationTitle("我的包裹")
+            .navigationTitle("我的快递")
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(ParcelAppearance.canvas)
