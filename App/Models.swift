@@ -40,10 +40,26 @@ struct ParcelItem: Identifiable, Codable, Hashable {
     var senderName: String? = nil // 寄件方，不冒充商品或店铺
     var courierName: String? = nil
     var orderCreatedAt: String? = nil // 订单创建时间，不等同揽收时间
-    var carrierSource: String? = nil // 数据来源渠道：菜鸟 / 中通 / 圆通 / 菜鸟+中通 等
+    var carrierSource: String? = nil // 数据来源渠道：菜鸟 / 顺丰 / 京东 / 拼多多 / 丰巢 / 中通 / 圆通 / 小米 / 华为 等
     var isSentParcel: Bool? = nil // true = 我寄出的包裹（中通/圆通寄件列表）
+    var orderId: String? = nil // 平台订单号（如 jd:xxx / pdd:xxx / mi:xxx / hw:xxx / fc:xxx）
+    var boxSpot: String? = nil // 快递柜格口位置（丰巢等）
 
-    var id: String { mailNo + (isSentParcel == true ? "-sent" : "") }
+    var id: String {
+        let base = mailNo.isEmpty ? (orderId ?? "") : mailNo
+        return base + (isSentParcel == true ? "-sent" : "")
+    }
+    var displayTrackingNumber: String {
+        if !mailNo.isEmpty { return mailNo }
+        if let orderId, let idx = orderId.firstIndex(of: ":") {
+            let suffix = String(orderId[orderId.index(after: idx)...])
+            if !suffix.isEmpty { return "订单 " + suffix }
+        }
+        return ""
+    }
+    var signedSortKey: String {
+        signedDate.isEmpty ? time : signedDate
+    }
     var isArrived: Bool {
         guard !isSigned else { return false }
         return !pickupCode.isEmpty || codeHidden
@@ -262,7 +278,44 @@ enum ParcelPresentation {
 
     static func archivable(_ numbers: [String], parcels: [ParcelItem]) -> Set<String> {
         let chosen = Set(numbers.map { $0.uppercased() })
-        return Set(parcels.filter { $0.isSigned && chosen.contains($0.mailNo.uppercased()) }.map(\.mailNo))
+        return Set(parcels.filter { $0.isSigned && !($0.mailNo.isEmpty) && chosen.contains($0.mailNo.uppercased()) }.map { $0.mailNo.uppercased() })
+    }
+}
+
+enum ParcelArchives {
+    private static let storageKey = "hiddenSigned.v2"
+    private static let legacyKey = "hiddenSigned"
+
+    static func normalized(_ mailNo: String) -> String {
+        mailNo.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    }
+
+    static func load(scope: String) -> Set<String> {
+        guard !scope.isEmpty else { return [] }
+        let map = UserDefaults.standard.dictionary(forKey: storageKey) as? [String: [String]] ?? [:]
+        if let scoped = map[scope] {
+            return Set(scoped.map(normalized).filter { !$0.isEmpty })
+        }
+        // 首次迁移旧版全局归档记录到当前账号组合并清理旧键。
+        if let legacy = UserDefaults.standard.string(forKey: legacyKey), !legacy.isEmpty {
+            let migrated = Set(legacy.split(separator: ",").map { normalized(String($0)) }.filter { !$0.isEmpty })
+            save(migrated, scope: scope)
+            UserDefaults.standard.removeObject(forKey: legacyKey)
+            return migrated
+        }
+        return []
+    }
+
+    static func save(_ items: Set<String>, scope: String) {
+        guard !scope.isEmpty else { return }
+        var map = UserDefaults.standard.dictionary(forKey: storageKey) as? [String: [String]] ?? [:]
+        let cleaned = items.map(normalized).filter { !$0.isEmpty }.sorted()
+        if cleaned.isEmpty {
+            map.removeValue(forKey: scope)
+        } else {
+            map[scope] = cleaned
+        }
+        UserDefaults.standard.set(map, forKey: storageKey)
     }
 }
 

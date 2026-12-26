@@ -1,0 +1,18 @@
+# Xcode / XcodeGen generated artifacts
+*.xcodeproj
+*.xcworkspace
+build/
+DerivedData/
+App/Info.plist
+App/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+
+# Packaging outputs
+Payload/
+dist/
+*.ipa
+*.tipa
+
+# macOS / Python
+.DS_Store
+__pycache__/
+*.pyc

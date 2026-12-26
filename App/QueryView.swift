@@ -234,7 +234,7 @@ struct QueryView: View {
         defer { if request == work { loading = false } }
         do {
             try Task.checkCancellation()
-            let result = try await MtopClient.shared.traceDetailed(mailNo: work.mailNo)
+            let result = try await fetchMultiChannelTrace(mailNo: work.mailNo)
             try Task.checkCancellation()
             guard request == work else { return }
             // Only fill metadata from an exact waybill match; never infer company
@@ -257,7 +257,45 @@ struct QueryView: View {
         } catch {
             guard request == work, !Task.isCancelled,
                   !RequestCancellation.isCancellation(error) else { return }
-            self.error = (error as? MtopError)?.errorDescription ?? error.localizedDescription
+            self.error = (error as? MtopError)?.errorDescription
+                ?? (error as? CarrierError)?.errorDescription
+                ?? error.localizedDescription
         }
+    }
+
+    private func fetchMultiChannelTrace(mailNo: String) async throws
+        -> (company: String, status: String, nodes: [TraceNode]) {
+        let upper = mailNo.uppercased()
+        if upper.hasPrefix("JD"), (try? JDClient.accountIdentity()) != nil {
+            if let nodes = try? await JDClient.shared.trace(mailNo: upper, orderId: nil, force: true), !nodes.isEmpty {
+                return ("京东快递", "", nodes)
+            }
+        }
+        if upper.hasPrefix("SF"), (try? SFClient.accountIdentity()) != nil {
+            if let nodes = try? await SFClient.shared.trace(mailNo: upper, force: true), !nodes.isEmpty {
+                return ("顺丰速运", "", nodes)
+            }
+        }
+        if await MtopClient.shared.accountIdentity() != nil {
+            let result = try await MtopClient.shared.traceDetailed(mailNo: upper, force: true)
+            if !result.nodes.isEmpty { return result }
+        }
+        // 未登录淘宝或菜鸟无结果时，支持公开轨迹接口（圆通/中通）作为兜底。
+        if upper.hasPrefix("YT") {
+            if let nodes = try? await YTOClient.shared.trace(mailNo: upper, force: true), !nodes.isEmpty {
+                return ("圆通速递", "", nodes)
+            }
+        }
+        if let nodes = try? await ZTOClient.shared.trace(mailNo: upper, force: true), !nodes.isEmpty {
+            return ("中通快递", "", nodes)
+        }
+        if !upper.hasPrefix("YT"),
+           let nodes = try? await YTOClient.shared.trace(mailNo: upper, force: true), !nodes.isEmpty {
+            return ("圆通速递", "", nodes)
+        }
+        if await MtopClient.shared.accountIdentity() == nil {
+            throw MtopError.noLogin
+        }
+        return ("", "", [])
     }
 }

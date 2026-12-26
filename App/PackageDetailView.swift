@@ -9,12 +9,34 @@ struct PackageDetailView: View {
     @State private var extraPickupCode = ""
     @State private var extraStation = ""
     @State private var extraStationAddress = ""
+    @State private var extraCourierName = ""
+    @State private var extraCourierPhone = ""
 
     private var displayPickupCode: String {
         parcel.pickupCode.isEmpty ? extraPickupCode : parcel.pickupCode
     }
     private var displayStation: String {
         parcel.station.isEmpty ? extraStation : parcel.station
+    }
+    private var displayStationAddress: String {
+        (parcel.stationAddress?.isEmpty == false ? parcel.stationAddress : nil) ?? extraStationAddress
+    }
+    private var displayCourierName: String {
+        (parcel.courierName?.isEmpty == false ? parcel.courierName : nil) ?? extraCourierName
+    }
+    private var displayPostmanMobile: String {
+        parcel.postmanMobile.isEmpty ? extraCourierPhone : parcel.postmanMobile
+    }
+    private var rawOrderNumber: String {
+        guard let oid = parcel.orderId, let idx = oid.firstIndex(of: ":") else { return "" }
+        return String(oid[oid.index(after: idx)...])
+    }
+
+    private func telURL(_ raw: String) -> URL? {
+        let allowed = Set("0123456789+*#-")
+        let cleaned = String(raw.filter { allowed.contains($0) })
+        guard cleaned.count >= 5 else { return nil }
+        return URL(string: "tel:\(cleaned)")
     }
 
     var body: some View {
@@ -43,24 +65,29 @@ struct PackageDetailView: View {
                             }
                         }
                     }
-                    HStack {
-                        Text(parcel.mailNo).font(.subheadline.monospaced()).textSelection(.enabled)
-                        Spacer(minLength: 4)
-                        Button {
-                            UIPasteboard.general.string = parcel.mailNo
-                            UISelectionFeedbackGenerator().selectionChanged()
-                        } label: {
-                            Image(systemName: "doc.on.doc")
+                    if !parcel.displayTrackingNumber.isEmpty {
+                        HStack {
+                            Text(parcel.displayTrackingNumber).font(.subheadline.monospaced()).textSelection(.enabled)
+                            Spacer(minLength: 4)
+                            let copyValue = parcel.mailNo.isEmpty ? rawOrderNumber : parcel.mailNo
+                            if !copyValue.isEmpty {
+                                Button {
+                                    UIPasteboard.general.string = copyValue
+                                    UISelectionFeedbackGenerator().selectionChanged()
+                                } label: {
+                                    Image(systemName: "doc.on.doc")
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel(parcel.mailNo.isEmpty ? "复制订单号" : "复制运单号")
+                            }
                         }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("复制运单号")
                     }
                     if !parcel.route.isEmpty {
                         Label(parcel.route, systemImage: "arrow.left.arrow.right")
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    if parcel.isSigned, !parcel.signedDate.isEmpty {
-                        Label("签收 · " + parcel.signedDate, systemImage: "clock")
+                    if parcel.isSigned, !parcel.signedSortKey.isEmpty {
+                        Label("签收 · " + parcel.signedSortKey, systemImage: "clock")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     if !parcel.isSigned && (!displayPickupCode.isEmpty || parcel.codeHidden || !displayStation.isEmpty) {
@@ -75,7 +102,10 @@ struct PackageDetailView: View {
                             } else if parcel.codeHidden {
                                 Text("取件码见短信 / 菜鸟 App").font(.subheadline)
                             }
-                            if !displayStation.isEmpty { Text(displayStation).font(.caption) }
+                            if !displayStation.isEmpty {
+                                let spot = (parcel.boxSpot?.isEmpty == false) ? " · \(parcel.boxSpot!)" : ""
+                                Text(displayStation + spot).font(.caption)
+                            }
                         }
                         .foregroundStyle(.green)
                         .padding(12)
@@ -84,7 +114,12 @@ struct PackageDetailView: View {
                     }
                 }
                 .padding(.vertical, 5)
-                .contextMenu { ParcelCopyMenu(parcel: parcel) }
+                .contextMenu {
+                    ParcelCopyMenu(parcel: parcel,
+                                   overridePickupCode: extraPickupCode,
+                                   overrideStation: extraStation,
+                                   overrideStationAddress: extraStationAddress)
+                }
             }
 
             Section("物流轨迹") {
@@ -112,6 +147,7 @@ struct PackageDetailView: View {
 
             Section("包裹信息") {
                 CopyableParcelField("店铺", value: parcel.shopName ?? "")
+                CopyableParcelField("订单号", value: rawOrderNumber, monospaced: true)
                 CopyableParcelField("寄件方", value: parcel.senderName ?? "")
                 CopyableParcelField("收件人", value: parcel.receiver)
                 CopyableParcelField("绑定备注", value: parcel.bindingRemark ?? "")
@@ -126,21 +162,30 @@ struct PackageDetailView: View {
             }
             Section("配送与联系") {
                 CopyableParcelField("驿站", value: displayStation)
-                CopyableParcelField("驿站地址", value: (parcel.stationAddress?.isEmpty == false ? parcel.stationAddress : nil) ?? extraStationAddress)
+                CopyableParcelField("格口位置", value: parcel.boxSpot ?? "")
+                CopyableParcelField("驿站地址", value: displayStationAddress)
                 CopyableParcelField("驿站营业", value: parcel.officeTime)
                 CopyableParcelField("详细地址", value: parcel.detailAddress)
-                CopyableParcelField("快递员姓名", value: parcel.courierName ?? "")
-                if !parcel.postmanMobile.isEmpty, let url = URL(string: "tel:\(parcel.postmanMobile)") {
-                    LabeledContent("快递员电话") {
-                        Link(parcel.postmanMobile, destination: url)
-                            .contextMenu { ParcelCopyButton(title: "复制快递员电话", value: parcel.postmanMobile) }
-                    }.font(.subheadline)
+                CopyableParcelField("快递员姓名", value: displayCourierName)
+                if !displayPostmanMobile.isEmpty {
+                    if let url = telURL(displayPostmanMobile) {
+                        LabeledContent("快递员电话") {
+                            Link(displayPostmanMobile, destination: url)
+                                .contextMenu { ParcelCopyButton(title: "复制快递员电话", value: displayPostmanMobile) }
+                        }.font(.subheadline)
+                    } else {
+                        CopyableParcelField("快递员电话", value: displayPostmanMobile)
+                    }
                 }
-                if !parcel.stationPhone.isEmpty, let url = URL(string: "tel:\(parcel.stationPhone)") {
-                    LabeledContent("驿站电话") {
-                        Link(parcel.stationPhone, destination: url)
-                            .contextMenu { ParcelCopyButton(title: "复制驿站电话", value: parcel.stationPhone) }
-                    }.font(.subheadline)
+                if !parcel.stationPhone.isEmpty {
+                    if let url = telURL(parcel.stationPhone) {
+                        LabeledContent("驿站电话") {
+                            Link(parcel.stationPhone, destination: url)
+                                .contextMenu { ParcelCopyButton(title: "复制驿站电话", value: parcel.stationPhone) }
+                        }.font(.subheadline)
+                    } else {
+                        CopyableParcelField("驿站电话", value: parcel.stationPhone)
+                    }
                 }
                 if !parcel.coordinate.isEmpty, let url = URL(string: "https://maps.apple.com/?q=\(parcel.coordinate)") {
                     LabeledContent("订单关联坐标") {
@@ -170,56 +215,153 @@ struct PackageDetailView: View {
     private func loadTrace(force: Bool = false) async {
         guard !Task.isCancelled else { return }
         let source = parcel.carrierSource ?? ""
-        // 中通详情能补取件码/驿站，优先；失败再退菜鸟轨迹。
-        if source.contains("中通") {
+        let mailNo = parcel.mailNo
+        let orderId = parcel.orderId ?? ""
+        var triedDedicatedChannel = false
+
+        // 1. 中通：详情接口可补充取件码/驿站。
+        if source.contains("中通"), !mailNo.isEmpty {
+            triedDedicatedChannel = true
             do {
-                let detail = try await ZTOClient.shared.detail(mailNo: parcel.mailNo, force: force)
+                let detail = try await ZTOClient.shared.detail(mailNo: mailNo, force: force)
                 guard !Task.isCancelled else { return }
                 extraPickupCode = detail.pickupCode
                 extraStation = detail.station
                 extraStationAddress = detail.stationAddress
                 if !detail.nodes.isEmpty {
                     nodes = detail.nodes
+                    error = nil
                     return
                 }
             } catch {
                 guard !Task.isCancelled, !RequestCancellation.isCancellation(error) else { return }
-                self.error = (error as? CarrierError)?.errorDescription
-                    ?? error.localizedDescription
+                self.error = (error as? CarrierError)?.errorDescription ?? error.localizedDescription
             }
             do {
-                let trace = try await ZTOClient.shared.trace(mailNo: parcel.mailNo, force: force)
+                let trace = try await ZTOClient.shared.trace(mailNo: mailNo, force: force)
                 guard !Task.isCancelled else { return }
                 if !trace.isEmpty { nodes = trace; error = nil; return }
             } catch {
                 guard !Task.isCancelled, !RequestCancellation.isCancellation(error) else { return }
             }
         }
-        if source.contains("圆通") {
+
+        // 2. 顺丰：查官网轨迹并补查派件员信息。
+        if (source.contains("顺丰") || mailNo.uppercased().hasPrefix("SF")),
+           !mailNo.isEmpty, (try? SFClient.accountIdentity()) != nil {
+            triedDedicatedChannel = true
+            if let man = await SFClient.shared.courierDetail(mailNo: mailNo) {
+                extraCourierName = man.name
+                extraCourierPhone = man.phone
+            }
             do {
-                let trace = try await YTOClient.shared.trace(mailNo: parcel.mailNo, force: force)
+                let trace = try await SFClient.shared.trace(mailNo: mailNo, force: force)
                 guard !Task.isCancelled else { return }
-                if !trace.isEmpty {
-                    nodes = trace
-                    error = nil
-                    return
-                }
+                if !trace.isEmpty { nodes = trace; error = nil; return }
             } catch {
                 guard !Task.isCancelled, !RequestCancellation.isCancellation(error) else { return }
-                self.error = (error as? CarrierError)?.errorDescription
-                    ?? error.localizedDescription
+                self.error = (error as? CarrierError)?.errorDescription ?? error.localizedDescription
             }
         }
+
+        // 3. 京东：京东快递或商城订单轨迹 + 快递员。
+        if (source.contains("京东") || mailNo.uppercased().hasPrefix("JD") || orderId.hasPrefix("jd:")),
+           (try? JDClient.accountIdentity()) != nil {
+            triedDedicatedChannel = true
+            if mailNo.uppercased().hasPrefix("JD"),
+               let man = await JDClient.shared.courierDetail(mailNo: mailNo) {
+                extraCourierName = man.name
+                extraCourierPhone = man.phone
+            }
+            do {
+                let trace = try await JDClient.shared.trace(mailNo: mailNo, orderId: parcel.orderId, force: force)
+                guard !Task.isCancelled else { return }
+                if !trace.isEmpty { nodes = trace; error = nil; return }
+            } catch {
+                guard !Task.isCancelled, !RequestCancellation.isCancellation(error) else { return }
+                self.error = (error as? CarrierError)?.errorDescription ?? error.localizedDescription
+            }
+        }
+
+        // 4. 拼多多订单页轨迹。
+        if (source.contains("拼多多") || orderId.hasPrefix("pdd:")),
+           orderId.hasPrefix("pdd:"), (try? PDDClient.accountIdentity()) != nil {
+            triedDedicatedChannel = true
+            do {
+                let trace = try await PDDClient.shared.trace(orderId: orderId, force: force)
+                guard !Task.isCancelled else { return }
+                if !trace.isEmpty { nodes = trace; error = nil; return }
+            } catch {
+                guard !Task.isCancelled, !RequestCancellation.isCancellation(error) else { return }
+                self.error = (error as? CarrierError)?.errorDescription ?? error.localizedDescription
+            }
+        }
+
+        // 5. 小米商城 / 华为商城订单详情轨迹。
+        if (source.contains("小米") || orderId.hasPrefix("mi:")),
+           orderId.hasPrefix("mi:"), (try? MiStoreClient.accountIdentity()) != nil {
+            triedDedicatedChannel = true
+            do {
+                let trace = try await MiStoreClient.shared.trace(orderId: orderId, force: force)
+                guard !Task.isCancelled else { return }
+                if !trace.isEmpty { nodes = trace; error = nil; return }
+            } catch {
+                guard !Task.isCancelled, !RequestCancellation.isCancellation(error) else { return }
+                self.error = (error as? CarrierError)?.errorDescription ?? error.localizedDescription
+            }
+        }
+        if (source.contains("华为") || orderId.hasPrefix("hw:")),
+           orderId.hasPrefix("hw:"), (try? HWStoreClient.accountIdentity()) != nil {
+            triedDedicatedChannel = true
+            do {
+                let trace = try await HWStoreClient.shared.trace(orderId: orderId, force: force)
+                guard !Task.isCancelled else { return }
+                if !trace.isEmpty { nodes = trace; error = nil; return }
+            } catch {
+                guard !Task.isCancelled, !RequestCancellation.isCancellation(error) else { return }
+                self.error = (error as? CarrierError)?.errorDescription ?? error.localizedDescription
+            }
+        }
+
+        // 6. 圆通公开轨迹。
+        if source.contains("圆通"), !mailNo.isEmpty {
+            triedDedicatedChannel = true
+            do {
+                let trace = try await YTOClient.shared.trace(mailNo: mailNo, force: force)
+                guard !Task.isCancelled else { return }
+                if !trace.isEmpty { nodes = trace; error = nil; return }
+            } catch {
+                guard !Task.isCancelled, !RequestCancellation.isCancellation(error) else { return }
+                self.error = (error as? CarrierError)?.errorDescription ?? error.localizedDescription
+            }
+        }
+
+        // 7. 菜鸟兜底：无运单号（如未发货订单或纯丰巢件）不调菜鸟；
+        //    非菜鸟渠道在未登录淘宝时不覆写原有渠道错误，也不把正常空轨迹变成「未登录淘宝」。
+        guard !mailNo.isEmpty else { return }
+        let hasTaobao = await MtopClient.shared.accountIdentity() != nil
+        let isCainiao = source.contains("菜鸟") || source.isEmpty
+        guard isCainiao || hasTaobao else { return }
         do {
-            let trace = try await MtopClient.shared.trace(mailNo: parcel.mailNo, force: force)
+            let trace = try await MtopClient.shared.trace(mailNo: mailNo, force: force)
             guard !Task.isCancelled else { return }
             nodes = trace
             if !nodes.isEmpty { error = nil }
         } catch {
             guard !Task.isCancelled, !RequestCancellation.isCancellation(error) else { return }
             if nodes.isEmpty {
-                self.error = (error as? MtopError)?.errorDescription
-                    ?? error.localizedDescription
+                let isAuthError: Bool
+                if let e = error as? MtopError {
+                    switch e {
+                    case .noLogin, .sessionExpired: isAuthError = true
+                    default: isAuthError = false
+                    }
+                } else {
+                    isAuthError = false
+                }
+                if !(triedDedicatedChannel && !isCainiao && isAuthError) && self.error == nil {
+                    self.error = (error as? MtopError)?.errorDescription ?? error.localizedDescription
+                }
             }
         }
     }

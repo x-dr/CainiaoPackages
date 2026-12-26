@@ -337,3 +337,189 @@ precondition(ParcelPresentation.archivable(["TEST001"], parcels: [stationParcel]
 precondition(ParcelNotes.key(scope: "accountA", mailNo: "abc") != ParcelNotes.key(scope: "accountB", mailNo: "abc"))
 precondition(ParcelNotes.normalized(String(repeating: "a", count: 200)).count == 160)
 print("Parcel grouping, batch actions and scoped notes regression checks passed")
+
+
+// YTO parser regression checks (negative signed protection + receiver classification).
+let ytoRecv = YTOParcelParser.parse([
+    "mailNo": "YT0000000001", "orderStatusName": "派送中",
+    "trackInfoDto": ["opCode": "710", "description": "正在派送", "opTime": "2026-12-20 10:00:00"]
+], sent: false)!
+precondition(!ytoRecv.isSigned && ytoRecv.carrierCode == "YTO")
+precondition(ParcelFilterGroup.kind.values(for: ytoRecv) == ["收件"])
+let ytoNeg = YTOParcelParser.parse(["mailNo": "YT0000000002", "orderStatusName": "未签收"], sent: false)!
+precondition(!ytoNeg.isSigned && ytoNeg.statusCode != "SIGN")
+let ytoSigned = YTOParcelParser.parse([
+    "mailNo": "YT0000000003", "orderStatusName": "已签收",
+    "trackInfoDto": ["opCode": "745", "opTime": "2026-12-21 12:00:00", "description": "本人签收"]
+], sent: false)!
+precondition(ytoSigned.isSigned && ytoSigned.signedDate == "2026-12-21 12:00:00")
+let ytoSent = YTOParcelParser.parse(["mailNo": "YT0000000004", "orderStatusName": "运输中"], sent: true)!
+precondition(ytoSent.isSentParcel == true && ParcelFilterGroup.kind.values(for: ytoSent) == ["寄件"])
+print("YTO parser regression checks passed")
+
+
+// SF Express parser regression checks.
+let sfNodes = SFParcelParser.nodes(from: [
+    ["scanDateTime": "2026-12-20 09:00:00", "remark": "已到达【测试菜鸟驿站】，取件码：8-2-109，联系<a>13000000000</a>"]
+])
+precondition(sfNodes.count == 1 && !sfNodes[0].text.contains("<a>"))
+let sfItem = SFParcelParser.parse([
+    "waybillno": "SF1234567890", "waybillStatus": 11,
+    "originOld": "深圳市", "destinationOld": "上海市"
+], nodes: sfNodes)!
+precondition(sfItem.isArrived && sfItem.pickupCode == "8-2-109" && sfItem.station == "测试菜鸟驿站")
+precondition(sfItem.route == "深圳市 → 上海市" && sfItem.postmanMobile == "13000000000")
+precondition(ParcelAccountSource.sf.matches(sfItem))
+let sfDone = SFParcelParser.parse(["waybillno": "SF0000000002", "waybillStatus": 4, "endTime": "2026-12-21 18:00:00"])!
+precondition(sfDone.isSigned && sfDone.signedDate == "2026-12-21 18:00:00")
+precondition(SFParcelParser.parse(["waybillno": "SF0000000003", "waybillStatus": 99]) == nil)
+print("SF parser regression checks passed")
+
+
+// Fengchao parser regression checks.
+let fcItems = FCParcelParser.parseCabinets([[
+    "address": "测试小区东门",
+    "boxes": [[
+        "location": "A区03号柜",
+        "packages": [
+            ["expressId": "SF1234567890", "companyName": "顺丰速运", "code": "668899", "sendTm": "2026-12-20 11:00:00"],
+            ["expressId": "FC-SHORT", "companyName": "圆通速递", "code": "112233", "sendTm": "2026-12-20 12:00:00"]
+        ]
+    ]]
+]])
+precondition(fcItems.count == 2)
+precondition(fcItems[0].mailNo == "SF1234567890" && fcItems[0].pickupCode == "668899" && fcItems[0].boxSpot == "A区03号柜")
+precondition(fcItems[0].station == "丰巢 测试小区东门")
+precondition(fcItems[1].mailNo.isEmpty && fcItems[1].id == "fc:FC-SHORT" && fcItems[1].pickupCode == "112233")
+print("Fengchao parser regression checks passed")
+
+
+// JD Express & JD Mall order parser regression checks.
+let jdExpress = JDParcelParser.parseExpress([
+    "baseOrderInfo": ["customOrderNo": "JDVA00000001", "cusBaseInfo": ["orderStatus": 9, "orderStatusName": "待自提"]],
+    "goodsInfos": [["goodsName": "测试键盘"]],
+    "shipmentInfo": [
+        "receiveCode": "5-1-208", "pickupCode": "WRONG-SENDER-CODE",
+        "endStation": ["stationName": "京东测试自提点", "telephone": "010-00000000", "addressInfo": ["address": "测试路1号"],
+                       "staffInfo": ["staffName": "测试员", "staffTelephone": "13000000001"]]
+    ]
+])!
+precondition(jdExpress.isArrived && jdExpress.pickupCode == "5-1-208" && jdExpress.station == "京东测试自提点")
+precondition(jdExpress.courierName == "测试员" && ParcelAccountSource.jd.matches(jdExpress))
+let jdOrder = JDParcelParser.parseOrder([
+    "orderId": "100020003000", "orderStatusShow": "正在派送", "shopName": "京东自营测试店",
+    "wareInfoList": [["wname": "测试耳机", "imageurl": "//img.jd.com/test.jpg"]],
+    "promptInfo": ["content": "预计%%%送达", "variableList": ["明天12:00"]]
+])!
+precondition(jdOrder.orderId == "jd:100020003000" && jdOrder.shopName == "京东自营测试店" && jdOrder.imageURL == "https://img.jd.com/test.jpg")
+precondition(JDParcelParser.parseOrder(["orderId": "100020003001", "orderStatusShow": "已取消"]) == nil)
+let jdTrackParsed = JDParcelParser.parseOrderTrack(from: [
+    "carrierInfos": [["waybillNumber": "JDVA00000001", "carrierName": "京东快递"]],
+    "virtualNumberInfo": ["virtualNumber": "9988", "stationName": "测试柜"],
+    "orderMessageList": [
+        ["message": "收货地址：测试省测试市", "crateTime": "2026-12-20 08:00:00"],
+        ["message": "您的快件已到达测试柜", "crateTime": "2026-12-20 10:00:00"]
+    ]
+])
+precondition(jdTrackParsed.mailNo == "JDVA00000001" && jdTrackParsed.pickupCode == "9988" && jdTrackParsed.nodes.count == 1)
+print("JD parser regression checks passed")
+
+
+// PDD orders, stations, and express page regression checks.
+let pddRaw: [String: Any] = [
+    "orders": [
+        ["type": 2, "orders": [
+            ["orderSn": "261220-111111", "orderStatusPrompt": "已发货", "orderGoods": [["goodsName": "测试日用品", "thumbUrl": "https://img.pddpic.com/a.jpg"]], "mall": ["mallName": "测试拼店"]],
+            ["orderSn": "261220-222222", "orderStatusPrompt": "已取消", "orderGoods": [[String: Any]]()]
+        ]]
+    ]
+]
+let pddExtracted = PDDParcelParser.extractOrders(from: pddRaw)
+precondition(pddExtracted.count == 2)
+let pddOrder = PDDParcelParser.parseOrder(pddExtracted[0])!
+precondition(pddOrder.orderId == "pdd:261220-111111" && pddOrder.shopName == "测试拼店")
+precondition(PDDParcelParser.parseOrder(pddExtracted[1]) == nil)
+let pddStations = PDDParcelParser.parseStations(from: [
+    "combine_list": [[
+        "station_name": "多多测试驿站",
+        "combine_track_list": [
+            ["tracking_number": "JT1234567890", "order_sn": "261220-111111", "pick_code": "取件码：4-3-21", "pickup_status": 0, "ship_name": "极兔速递"],
+            ["tracking_number": "JT0000000000", "pickup_status": 1, "pick_code": "OLD"]
+        ]
+    ]]
+])
+precondition(pddStations.count == 1 && pddStations[0].pickupCode == "4-3-21" && pddStations[0].station == "多多测试驿站")
+print("PDD parser regression checks passed")
+
+
+// Xiaomi & Huawei store parser regression checks.
+let miOrder = StoreParcelParser.parseMiOrder([
+    "order_id": "5261200001", "order_status_info": ["info": "已发货"],
+    "product": [["product_name": "测试手机", "image_url": "https://cdn.cnbj0.fds.api.mi-img.com/a.png"]],
+    "add_time": "2026-12-20 09:00:00"
+])!
+precondition(miOrder.orderId == "mi:5261200001" && miOrder.shopName == "小米商城")
+precondition(StoreParcelParser.parseMiOrder(["order_id": "5261200002", "pickup_info": ["is_pick_up": true], "order_status_info": ["info": "已发货"]]) == nil)
+let miDetail = StoreParcelParser.parseMiDetail(["data": ["delivers": [["express_sn": "SF1234567890", "express_name": "顺丰速运", "express_trace": [["time": "2026-12-20 12:00:00", "track": "已揽收"]]]]]])
+precondition(miDetail.mailNo == "SF1234567890" && miDetail.nodes.count == 1)
+let hwOrder = StoreParcelParser.parseHWOrder([
+    "orderCode": "202612200001", "status": 6, "deliveryMode": 1,
+    "ordItemList": [["skuName": "测试平板", "photoPath": "/p/", "photoName": "pic.png"]]
+])!
+precondition(hwOrder.orderId == "hw:202612200001" && hwOrder.imageURL == "https://res.vmallres.com/pimages/p/428_428_pic.png")
+precondition(StoreParcelParser.parseHWOrder(["orderCode": "202612200002", "status": 6, "deliveryMode": 2]) == nil)
+let hwDetail = StoreParcelParser.parseHWDetail([
+    "orderDetail": [
+        "logistics": [
+            ["logisticsRefId": "INVOICE99999", "logisticsType": "1", "logisticsName": "发票"],
+            ["logisticsRefId": "SF9988776655", "logisticsType": "0", "logisticsName": "顺丰速运"]
+        ],
+        "logs": [
+            ["logType": "1", "logDescription": "内部审核", "disposeTimeInfo": "2026-12-20 08:00:00"],
+            ["logType": "2", "logDescription": "快件已发出", "disposeTimeInfo": "2026-12-20 09:00:00"]
+        ]
+    ]
+])
+precondition(hwDetail.mailNo == "SF9988776655" && hwDetail.nodes.count == 1 && hwDetail.nodes[0].text == "快件已发出")
+print("Store (Xiaomi/Huawei) parser regression checks passed")
+
+
+// HTML JSON extractor, ASN.1 SPKI->PKCS#1 unwrapper, and strict percent encoding checks.
+let sampleHTML = #"<html><script>window.rawData = {"orders":[{"orderSn":"A1","note":"hello \"world\" {}"}]};</script></html>"#
+let extractedHTML = HTMLJSONExtractor.extract(from: sampleHTML, markerPattern: #"window\.rawData\s*="#)
+precondition(extractedHTML != nil && (extractedHTML?["orders"] as? [[String: Any]])?.count == 1)
+precondition(HTMLJSONExtractor.extract(from: "window.rawData = null;", markerPattern: #"window\.rawData\s*="#) == nil)
+let pkcs1Sample = Data([0x30, 0x06, 0x02, 0x01, 0x05, 0x02, 0x01, 0x03]) // SEQUENCE { INT 5, INT 3 }
+let spkiSample = Data([0x30, 0x0F, 0x30, 0x02, 0x05, 0x00, 0x03, 0x09, 0x00]) + pkcs1Sample
+precondition(ASN1RSAKey.pkcs1PublicKeyData(fromPEMOrBase64: spkiSample.base64EncodedString()) == pkcs1Sample)
+precondition(ASN1RSAKey.pkcs1PublicKeyData(fromPEMOrBase64: pkcs1Sample.base64EncodedString()) == pkcs1Sample)
+precondition(StrictPercentEncoding.encode("a+b/c=d") == "a%2Bb%2Fc%3Dd")
+print("HTML extractor, ASN.1 RSA key, and strict encoding regression checks passed")
+
+
+// Multi-channel merging & scoped archives & provider session status checks.
+var miEnriched = miOrder
+miEnriched.mailNo = "SF1234567890"
+let mergedAll = ParcelMerger.merge(cainiao: [], carriers: [sfItem, miEnriched, fcItems[0], pddOrder, pddStations[0]])
+precondition(mergedAll.count == 2)
+let mergedSF = mergedAll.first { $0.mailNo == "SF1234567890" }!
+precondition(mergedSF.title == "测试手机" && mergedSF.shopName == "小米商城" && mergedSF.boxSpot == "A区03号柜")
+precondition(ParcelAccountSource.sources(for: mergedSF) == [.sf, .mi, .fc])
+let mergedPDD = mergedAll.first { $0.orderId == "pdd:261220-111111" }!
+precondition(mergedPDD.mailNo == "JT1234567890" && mergedPDD.isArrived && mergedPDD.pickupCode == "4-3-21")
+
+// Account-scoped archives must not bleed across account scopes.
+ParcelArchives.save(["TEST-ARCH-A"], scope: "scope-unit-A")
+ParcelArchives.save([], scope: "scope-unit-B")
+precondition(ParcelArchives.load(scope: "scope-unit-A").contains("TEST-ARCH-A"))
+precondition(ParcelArchives.load(scope: "scope-unit-B").isEmpty)
+ParcelArchives.save([], scope: "scope-unit-A")
+
+precondition(CarrierSessionStatus.sfExpired(httpStatus: 200, code: 121, authenticated: true))
+precondition(!CarrierSessionStatus.sfExpired(httpStatus: 200, code: 0, authenticated: true))
+precondition(CarrierSessionStatus.fcExpired(httpStatus: 401, authenticated: true))
+precondition(CarrierSessionStatus.jdExpired(httpStatus: 200, code: "3", authenticated: true))
+precondition(CarrierSessionStatus.pddExpired(httpStatus: 200, code: "40001", authenticated: true))
+precondition(CarrierSessionStatus.miExpired(httpStatus: 200, code: "10001002", authenticated: true))
+precondition(CarrierSessionStatus.hwExpired(httpStatus: 200, code: "200001", authenticated: true))
+print("Multi-channel merge, scoped archives and provider expiration checks passed")

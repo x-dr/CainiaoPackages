@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WebKit
 
 /// 手机号/验证码输入规范化：iOS 自动填充会把手机号格式化成
@@ -31,13 +32,64 @@ enum PhoneInput {
     }
 }
 
-/// Three independent accounts; only a completed sync verifies a session.
+/// 统一分发各渠道的登录弹窗（供账号管理页和首页直接重登共用）。
+struct ChannelLoginSheet: View {
+    let channel: PackageStore.Channel
+    let onDone: () -> Void
+
+    var body: some View {
+        switch channel {
+        case .cainiao:
+            LoginView(onDone: onDone)
+        case .sf:
+            PlatformWebLoginView(
+                title: "登录顺丰",
+                hint: "在顺丰官网完成登录并看到首页/运单页后，点右上角「登录完成」。",
+                initialURL: "https://www.sf-express.com/mobile/cn/sc/login",
+                onHarvest: { cookies in try await SFClient.shared.saveLogin(cookies: cookies) },
+                onDone: onDone
+            )
+        case .jd:
+            PlatformWebLoginView(
+                title: "登录京东",
+                hint: "在京东官网完成登录并看到订单列表后，点右上角「登录完成」。",
+                initialURL: "https://trade.m.jd.com/order/orderlist_jdm.shtml?orderType=all&source=m_outer_jx_order",
+                onHarvest: { cookies in try await JDClient.shared.saveLogin(cookies: cookies) },
+                onDone: onDone
+            )
+        case .pdd:
+            PDDLoginView(onDone: onDone)
+        case .fc:
+            FCLoginView(onDone: onDone)
+        case .zto:
+            ZTOLoginView(onDone: onDone)
+        case .yto:
+            YTOLoginView(onDone: onDone)
+        case .mi:
+            PlatformWebLoginView(
+                title: "登录小米商城",
+                hint: "在小米商城完成登录并看到订单列表后，点右上角「登录完成」。",
+                initialURL: "https://m.mi.com/order/list",
+                onHarvest: { cookies in try await MiStoreClient.shared.saveLogin(cookies: cookies) },
+                onDone: onDone
+            )
+        case .hw:
+            PlatformWebLoginView(
+                title: "登录华为商城",
+                hint: "在华为商城完成登录并看到订单列表后，点右上角「登录完成」。",
+                initialURL: "https://m.vmall.com/member/order",
+                onHarvest: { cookies in try await HWStoreClient.shared.saveLogin(cookies: cookies) },
+                onDone: onDone
+            )
+        }
+    }
+}
+
+/// Independent multi-platform accounts; only a completed sync verifies a session.
 struct AccountsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var store: PackageStore
-    @State private var showTaobao = false
-    @State private var showZTOLogin = false
-    @State private var showYTOLogin = false
+    @State private var activeLogin: PackageStore.Channel?
     @State private var logoutTarget: PackageStore.Channel?
     @State private var confirmLogout = false
     @State private var logoutError: String?
@@ -51,24 +103,44 @@ struct AccountsView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("连接你的快递账号")
                             .font(.title2.weight(.bold))
-                        Text("各平台独立管理，仅同步可用的账号。")
+                        Text("各平台独立管理，仅同步可用的账号，按运单号自动合并去重。")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
+
                     VStack(alignment: .leading, spacing: 0) {
-                        accountRow(.cainiao, title: "淘宝 / 菜鸟", subtitle: "收件 · 亲友件",
-                                   symbol: "bag.fill", color: .orange, phone: "",
-                                   login: { showTaobao = true }, logout: { requestLogout(.cainiao) })
+                        accountRow(.cainiao, title: "淘宝 / 菜鸟", subtitle: "收件 · 亲友件 · 取件码",
+                                   symbol: "bag.fill", color: .orange, phone: "")
                         Divider().padding(.leading, 66)
-                        accountRow(.zto, title: "中通快递", subtitle: "收件 · 寄件 · 亲友件",
-                                   symbol: "shippingbox.fill", color: .blue, phone: ZTOClient.phone,
-                                   login: { showZTOLogin = true }, logout: { requestLogout(.zto) })
+                        accountRow(.jd, title: "京东", subtitle: "京东快递 · 订单 · 取件码",
+                                   symbol: "cart.fill", color: .red, phone: "")
                         Divider().padding(.leading, 66)
-                        accountRow(.yto, title: "圆通速递", subtitle: "收件 · 寄件",
-                                   symbol: "shippingbox.fill", color: .purple, phone: YTOClient.phone,
-                                   login: { showYTOLogin = true }, logout: { requestLogout(.yto) })
+                        accountRow(.pdd, title: "拼多多", subtitle: "订单 · 多多驿站取件码",
+                                   symbol: "tag.fill", color: .pink, phone: "")
+                        Divider().padding(.leading, 66)
+                        accountRow(.sf, title: "顺丰速运", subtitle: "近 60 件我收运单 · 实时轨迹",
+                                   symbol: "hare.fill", color: .primary, phone: "")
+                        Divider().padding(.leading, 66)
+                        accountRow(.fc, title: "丰巢", subtitle: "快递柜待取件 · 取件码与格口",
+                                   symbol: "archivebox.fill", color: .green, phone: FCClient.phone)
                     }
                     .background(ParcelAppearance.card, in: RoundedRectangle(cornerRadius: 18))
+
+                    VStack(alignment: .leading, spacing: 0) {
+                        accountRow(.zto, title: "中通快递", subtitle: "收件 · 寄件 · 亲友件",
+                                   symbol: "shippingbox.fill", color: .blue, phone: ZTOClient.phone)
+                        Divider().padding(.leading, 66)
+                        accountRow(.yto, title: "圆通速递", subtitle: "收件 · 寄件",
+                                   symbol: "shippingbox.fill", color: .purple, phone: YTOClient.phone)
+                        Divider().padding(.leading, 66)
+                        accountRow(.mi, title: "小米商城", subtitle: "官方商城订单 · 补全商品名图",
+                                   symbol: "iphone", color: .orange, phone: "")
+                        Divider().padding(.leading, 66)
+                        accountRow(.hw, title: "华为商城", subtitle: "官方商城订单 · 补全商品名图",
+                                   symbol: "laptopcomputer", color: .red, phone: "")
+                    }
+                    .background(ParcelAppearance.card, in: RoundedRectangle(cornerRadius: 18))
+
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
                             Label("包裹同步", systemImage: "arrow.triangle.2.circlepath")
@@ -84,7 +156,7 @@ struct AccountsView: View {
                                     .frame(minHeight: 44)
                             }
                         }
-                        Text("按运单号合并去重。未登录或已确认过期的平台不会发起列表同步请求。")
+                        Text("按运单号、订单号与丰巢取件码合并去重。未登录或已确认过期的平台不会发起列表同步请求。")
                             .font(.footnote).foregroundStyle(.secondary)
                         if let last = store.lastUpdated {
                             Label {
@@ -103,7 +175,7 @@ struct AccountsView: View {
                         Divider()
                         Label("隐私与安全", systemImage: "lock.shield")
                             .font(.headline)
-                        Text("淘宝 Cookie 和中通、圆通 Token 仅保存在本机。待验证不代表已登录；同步失败不会自动清除凭据。")
+                        Text("各平台凭据仅保存在本机 Keychain（淘宝保存在本机 WebKit），仅向对应官方域名发送。待验证不代表已登录；同步失败不会自动清除凭据。")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     .padding(16)
@@ -121,14 +193,8 @@ struct AccountsView: View {
                 }
             }
             .task { await store.reloadAccountStates() }
-            .sheet(isPresented: $showTaobao) {
-                LoginView { changed(.cainiao) }
-            }
-            .sheet(isPresented: $showZTOLogin) {
-                ZTOLoginView { changed(.zto) }
-            }
-            .sheet(isPresented: $showYTOLogin) {
-                YTOLoginView { changed(.yto) }
+            .sheet(item: $activeLogin) { channel in
+                ChannelLoginSheet(channel: channel) { changed(channel) }
             }
             .alert("退出登录？", isPresented: $confirmLogout) {
                 Button("取消", role: .cancel) { logoutTarget = nil }
@@ -138,9 +204,15 @@ struct AccountsView: View {
                     Task {
                         do {
                             switch target {
-                            case .zto: try ZTOClient.logout()
-                            case .yto: try YTOClient.logout()
                             case .cainiao: await MtopClient.shared.logout()
+                            case .jd: try await JDClient.shared.logout()
+                            case .pdd: try await PDDClient.shared.logout()
+                            case .sf: try await SFClient.shared.logout()
+                            case .fc: try await FCClient.shared.logout()
+                            case .zto: try await ZTOClient.shared.logout()
+                            case .yto: try await YTOClient.shared.logout()
+                            case .mi: try await MiStoreClient.shared.logout()
+                            case .hw: try await HWStoreClient.shared.logout()
                             }
                             await store.accountDidChange(target)
                         } catch { logoutError = error.localizedDescription }
@@ -173,8 +245,7 @@ struct AccountsView: View {
     }
 
     private func accountRow(_ channel: PackageStore.Channel, title: String, subtitle: String,
-                            symbol: String, color: Color, phone: String,
-                            login: @escaping () -> Void, logout: (() -> Void)? = nil) -> some View {
+                            symbol: String, color: Color, phone: String) -> some View {
         let state = store.accountStates[channel]
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 12) {
@@ -213,8 +284,8 @@ struct AccountsView: View {
             }
             HStack(spacing: 12) {
                 Spacer(minLength: 0)
-                if let state, state.hasCredentials, let logout {
-                    Button("退出", role: .destructive, action: logout)
+                if let state, state.hasCredentials {
+                    Button("退出", role: .destructive) { requestLogout(channel) }
                         .font(.subheadline)
                         .buttonStyle(.borderless)
                         .frame(minHeight: 44)
@@ -226,7 +297,7 @@ struct AccountsView: View {
                     .accessibilityLabel("仅同步" + channel.title)
                     .disabled(store.isLoading)
                 }
-                Button(state?.hasCredentials == true ? "重新登录" : "登录", action: login)
+                Button(state?.hasCredentials == true ? "重新登录" : "登录") { activeLogin = channel }
                     .font(.subheadline.weight(.semibold))
                     .buttonStyle(.bordered)
                     .tint(state == .expired ? Color.orange : Color.accentColor)
@@ -239,6 +310,286 @@ struct AccountsView: View {
     }
 }
 
+// MARK: - 通用隔离 WebView 登录（顺丰 / 京东 / 拼多多 / 小米 / 华为）
+
+@MainActor
+private final class EphemeralWebBox: NSObject, ObservableObject, WKNavigationDelegate {
+    weak var webView: WKWebView?
+
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let scheme = navigationAction.request.url?.scheme?.lowercased() ?? ""
+        if scheme.isEmpty || ["http", "https", "about", "data", "blob"].contains(scheme) {
+            decisionHandler(.allow)
+        } else {
+            decisionHandler(.cancel)
+        }
+    }
+}
+
+private struct EphemeralWebView: UIViewRepresentable {
+    let initialURL: String
+    @ObservedObject var box: EphemeralWebBox
+
+    func makeUIView(context: Context) -> WKWebView {
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .nonPersistent()
+        let webView = WKWebView(frame: .zero, configuration: cfg)
+        webView.customUserAgent = mobileSafariUA
+        webView.navigationDelegate = box
+        box.webView = webView
+        if let url = URL(string: initialURL) {
+            webView.load(URLRequest(url: url))
+        }
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+struct PlatformWebLoginView: View {
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    let hint: String
+    let initialURL: String
+    let onHarvest: ([StoredCookie]) async throws -> Void
+    let onDone: () -> Void
+
+    @StateObject private var box = EphemeralWebBox()
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Text(hint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(ParcelAppearance.canvas)
+                EphemeralWebView(initialURL: initialURL, box: box)
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }.disabled(busy)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if busy {
+                        ProgressView()
+                    } else {
+                        Button("登录完成") { Task { await complete() } }
+                            .fontWeight(.semibold)
+                    }
+                }
+            }
+            .alert("未能读取登录态", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+                Button("继续登录", role: .cancel) { error = nil }
+            } message: {
+                Text(error ?? "")
+            }
+        }
+    }
+
+    private func complete() async {
+        guard let webView = box.webView else { return }
+        busy = true
+        defer { busy = false }
+        let raw = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+        let cookies = raw.map(StoredCookie.init(httpCookie:))
+        do {
+            try await onHarvest(cookies)
+            dismiss()
+            onDone()
+        } catch {
+            self.error = (error as? CarrierError)?.errorDescription ?? error.localizedDescription
+        }
+    }
+}
+
+// MARK: - 拼多多登录（官方网页 + 粘贴 Cookie 双模式）
+
+struct PDDLoginView: View {
+    @Environment(\.dismiss) private var dismiss
+    var onDone: () -> Void
+
+    @State private var showWeb = false
+    @State private var pastedCookie = ""
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("官方网页登录") {
+                    Text("在拼多多官方网页点「手机登录」完成登录，看到订单页后点右上角「登录完成」。网页登录可能会使本机拼多多 App 退出登录。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("打开拼多多网页登录") { showWeb = true }
+                }
+                Section("粘贴 Cookie（不挤掉拼多多 App）") {
+                    Text("若已抓包获取拼多多请求中的 Cookie（需包含 PDDAccessToken），可直接粘贴导入。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    TextEditor(text: $pastedCookie)
+                        .font(.caption.monospaced())
+                        .frame(minHeight: 88)
+                    HStack {
+                        Button("从剪贴板粘贴") {
+                            if let text = UIPasteboard.general.string {
+                                pastedCookie = text
+                            }
+                        }
+                        Spacer()
+                        Button("导入 Cookie") { Task { await importCookie() } }
+                            .disabled(busy || pastedCookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                if let error {
+                    Section { Text(error).foregroundStyle(.red) }
+                }
+            }
+            .navigationTitle("登录拼多多")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $showWeb) {
+                PlatformWebLoginView(
+                    title: "拼多多网页登录",
+                    hint: "请在页面内完成登录并看到订单列表后，点右上角「登录完成」。",
+                    initialURL: "https://mobile.yangkeduo.com/orders.html",
+                    onHarvest: { cookies in try await PDDClient.shared.saveLogin(cookies: cookies) },
+                    onDone: {
+                        showWeb = false
+                        dismiss()
+                        onDone()
+                    }
+                )
+            }
+        }
+    }
+
+    private func importCookie() async {
+        busy = true
+        defer { busy = false }
+        do {
+            try await PDDClient.shared.savePastedCookie(pastedCookie)
+            error = nil
+            dismiss()
+            onDone()
+        } catch {
+            self.error = (error as? CarrierError)?.errorDescription ?? error.localizedDescription
+        }
+    }
+}
+
+// MARK: - 丰巢登录（原生手机号 + 短信验证码）
+
+struct FCLoginView: View {
+    @Environment(\.dismiss) private var dismiss
+    var onDone: () -> Void
+
+    @State private var phone = PhoneInput.normalizePhone(FCClient.phone)
+    @State private var smsCode = ""
+    @State private var pending: FCPendingLogin?
+    @State private var busy = false
+    @State private var countdown = 0
+    @State private var countdownTask: Task<Void, Never>?
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("手机号") {
+                    TextField("手机号", text: PhoneInput.phoneBinding($phone))
+                        .keyboardType(.phonePad)
+                        .textContentType(.telephoneNumber)
+                        .disabled(busy)
+                    Text("仅用于接收丰巢登录短信验证码，凭据保存在本机 Keychain。若丰巢要求滑块验证，请稍后再试。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Section("短信验证码") {
+                    Button(countdown > 0 ? "\(countdown) 秒后可重发"
+                           : (pending != nil ? "重新发送短信" : "发送短信验证码")) {
+                        Task { await sendSMS() }
+                    }
+                    .disabled(busy || countdown > 0 || phone.count != 11)
+                    if pending != nil {
+                        Text("短信已发送，请输入验证码完成登录。")
+                            .font(.caption).foregroundStyle(.green)
+                    }
+                    TextField("短信验证码", text: PhoneInput.digitsBinding($smsCode, limit: 8))
+                        .keyboardType(.numberPad)
+                        .textContentType(.oneTimeCode)
+                        .disabled(busy)
+                    Button {
+                        Task { await login() }
+                    } label: {
+                        if busy {
+                            HStack { ProgressView(); Text("处理中…") }
+                        } else {
+                            Text("登录")
+                        }
+                    }
+                    .disabled(busy || pending == nil || smsCode.isEmpty)
+                }
+                if let error {
+                    Section { Text(error).foregroundStyle(.red) }
+                }
+            }
+            .navigationTitle("登录丰巢")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+            .onDisappear {
+                countdownTask?.cancel()
+                countdownTask = nil
+            }
+        }
+    }
+
+    private func sendSMS() async {
+        busy = true
+        defer { busy = false }
+        do {
+            pending = try await FCClient.shared.sendCode(phone: PhoneInput.normalizePhone(phone))
+            error = nil
+            countdownTask?.cancel()
+            countdown = 60
+            countdownTask = Task {
+                while countdown > 0 && !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    if !Task.isCancelled && countdown > 0 { countdown -= 1 }
+                }
+            }
+        } catch {
+            self.error = (error as? CarrierError)?.errorDescription ?? error.localizedDescription
+        }
+    }
+
+    private func login() async {
+        guard let pending else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            try await FCClient.shared.login(pending: pending, smsCode: PhoneInput.digitsOnly(smsCode, limit: 8))
+            error = nil
+            dismiss()
+            onDone()
+        } catch {
+            self.error = (error as? CarrierError)?.errorDescription ?? error.localizedDescription
+        }
+    }
+}
+
 // MARK: - 中通登录
 
 struct ZTOLoginView: View {
@@ -246,6 +597,7 @@ struct ZTOLoginView: View {
     var onDone: () -> Void
 
     @State private var phone = PhoneInput.normalizePhone(ZTOClient.phone)
+    @State private var phoneEdited = false
     @State private var password = ""
     @State private var busy = false
     @State private var error: String?
@@ -255,9 +607,15 @@ struct ZTOLoginView: View {
         NavigationStack {
             Form {
                 Section("密码登录（免滑块，推荐）") {
-                    TextField("手机号", text: PhoneInput.phoneBinding($phone))
-                        .keyboardType(.phonePad)
-                        .textContentType(.telephoneNumber)
+                    TextField("手机号", text: Binding(
+                        get: { phone },
+                        set: {
+                            phone = PhoneInput.normalizePhone($0)
+                            phoneEdited = true
+                        }
+                    ))
+                    .keyboardType(.phonePad)
+                    .textContentType(.telephoneNumber)
                     SecureField("中通账号密码", text: $password)
                     Button {
                         Task { await login() }
@@ -331,7 +689,9 @@ struct ZTOLoginView: View {
             return
         }
         do {
-            try ZTOClient.saveToken(token, phone: PhoneInput.normalizePhone(phone))
+            // 仅在本次表单明确输入了 11 位手机号时绑定，避免网页换号时误沿用旧账号手机号。
+            let normalized = (phoneEdited && phone.count == 11) ? PhoneInput.normalizePhone(phone) : ""
+            try ZTOClient.saveToken(token, phone: normalized)
             showWeb = false
             dismiss()
             onDone()
@@ -347,9 +707,7 @@ private struct ZTOWebView: UIViewRepresentable {
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .default()
         let webView = WKWebView(frame: .zero, configuration: cfg)
-        webView.customUserAgent =
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
-            + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        webView.customUserAgent = mobileSafariUA
         if let url = URL(string: "https://www.zto.com/") {
             webView.load(URLRequest(url: url))
         }
@@ -373,6 +731,7 @@ struct YTOLoginView: View {
     @State private var busy = false
     @State private var smsSent = false
     @State private var countdown = 0
+    @State private var countdownTask: Task<Void, Never>?
     @State private var error: String?
 
     var body: some View {
@@ -447,6 +806,10 @@ struct YTOLoginView: View {
                 }
             }
             .task { await loadCaptcha() }
+            .onDisappear {
+                countdownTask?.cancel()
+                countdownTask = nil
+            }
         }
     }
 
@@ -479,11 +842,12 @@ struct YTOLoginView: View {
                 randValue: randValue)
             smsSent = true
             error = nil
+            countdownTask?.cancel()
             countdown = 60
-            Task {
-                while countdown > 0 {
+            countdownTask = Task {
+                while countdown > 0 && !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
-                    if countdown > 0 { countdown -= 1 }
+                    if !Task.isCancelled && countdown > 0 { countdown -= 1 }
                 }
             }
         } catch {

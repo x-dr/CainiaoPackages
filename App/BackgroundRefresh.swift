@@ -1,6 +1,5 @@
 import Foundation
 import BackgroundTasks
-import UserNotifications
 
 /// 后台定时刷新：系统调度（约 30 分钟起，不保证准时），
 /// 发现新到站/新取件码时发本地通知。

@@ -123,7 +123,7 @@ actor MtopClient {
             guard (200..<300).contains(http.statusCode) else {
                 throw MtopError.api("HTTP \(http.statusCode)")
             }
-            guard let json = try JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+            guard let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
                 throw MtopError.badResponse
             }
             let ret = (json["ret"] as? [String])?.first ?? ""
@@ -177,9 +177,6 @@ actor MtopClient {
         throw MtopError.api("菜鸟达到分页上限，已保留原缓存")
     }
 
-    // MARK: - 身份码
-
-    /// 菜鸟驿站出库身份码。H5 入口未验证，失败时抛错由 UI 展示。
     // MARK: - 轨迹
 
     func trace(mailNo: String, force: Bool = false) async throws -> [TraceNode] {

@@ -60,7 +60,7 @@ struct ParcelSummaryRow: View {
             ParcelThumbnail(parcel: parcel, size: 36)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                Text([parcel.company, parcel.mailNo].filter { !$0.isEmpty }.joined(separator: " · "))
+                Text([parcel.company, parcel.displayTrackingNumber].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
                 if !note.isEmpty {
                     Text(note).font(.caption).foregroundStyle(.orange).lineLimit(1)
@@ -102,7 +102,7 @@ struct ParcelSummaryRow: View {
                     if let sender = parcel.senderName, !sender.isEmpty {
                         metadata("寄件方："+sender, icon: "person")
                     }
-                    Text([parcel.company, parcel.mailNo].filter { !$0.isEmpty }.joined(separator: " · "))
+                    Text([parcel.company, parcel.displayTrackingNumber].filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -111,10 +111,13 @@ struct ParcelSummaryRow: View {
             }
             if !note.isEmpty { metadata(note, icon: "note.text") }
             if !parcel.receiverDisplay.isEmpty { metadata(parcel.receiverDisplay, icon: "person.crop.circle") }
-            if !parcel.station.isEmpty { metadata(parcel.station, icon: "mappin.and.ellipse") }
+            if !parcel.station.isEmpty {
+                let spot = (parcel.boxSpot?.isEmpty == false) ? " · \(parcel.boxSpot!)" : ""
+                metadata(parcel.station + spot, icon: "mappin.and.ellipse")
+            }
             if !parcel.route.isEmpty { metadata(parcel.route, icon: "arrow.left.arrow.right") }
-            if parcel.isSigned, !parcel.signedDate.isEmpty {
-                metadata("签收 · " + String(parcel.signedDate.prefix(16)), icon: "clock")
+            if parcel.isSigned, !parcel.signedSortKey.isEmpty {
+                metadata("签收 · " + String(parcel.signedSortKey.prefix(16)), icon: "clock")
             } else if !parcel.time.isEmpty {
                 metadata("更新 · " + String(parcel.time.prefix(16)), icon: "clock")
             }
@@ -249,20 +252,39 @@ struct ParcelCopyButton: View {
 
 struct ParcelCopyMenu: View {
     let parcel: ParcelItem
+    var overridePickupCode: String = ""
+    var overrideStation: String = ""
+    var overrideStationAddress: String = ""
+
+    private var effectivePickupCode: String {
+        parcel.pickupCode.isEmpty ? overridePickupCode : parcel.pickupCode
+    }
+    private var effectiveStation: String {
+        parcel.station.isEmpty ? overrideStation : parcel.station
+    }
+    private var effectiveStationAddress: String {
+        (parcel.stationAddress?.isEmpty == false ? parcel.stationAddress! : overrideStationAddress)
+    }
+    private var orderNumber: String {
+        guard let oid = parcel.orderId, let idx = oid.firstIndex(of: ":") else { return "" }
+        return String(oid[oid.index(after: idx)...])
+    }
+
     var body: some View {
         ParcelCopyButton(title: "复制运单号", value: parcel.mailNo)
         if !parcel.isSigned {
-            ParcelCopyButton(title: "复制取件码", value: parcel.pickupCode)
+            ParcelCopyButton(title: "复制取件码", value: effectivePickupCode)
         }
         ParcelCopyButton(title: "复制商品名称", value: parcel.title)
         ParcelCopyButton(title: "复制店铺名称", value: parcel.shopName ?? "")
         Menu("复制其他信息") {
+            ParcelCopyButton(title: "复制订单号", value: orderNumber)
             ParcelCopyButton(title: "复制快递公司", value: parcel.company)
             ParcelCopyButton(title: "复制收件人", value: parcel.receiver)
             ParcelCopyButton(title: "复制收件号码", value: parcel.receiverPhone ?? "")
             ParcelCopyButton(title: "复制绑定备注", value: parcel.bindingRemark ?? "")
             ParcelCopyButton(title: "复制收件地址", value: parcel.detailAddress)
-            ParcelCopyButton(title: "复制驿站地址", value: parcel.stationAddress ?? "")
+            ParcelCopyButton(title: "复制驿站地址", value: effectiveStationAddress)
             ParcelCopyButton(title: "复制快递员电话", value: parcel.postmanMobile)
             ParcelCopyButton(title: "复制驿站电话", value: parcel.stationPhone)
             ParcelCopyButton(title: "复制物流信息", value: parcel.latest)
@@ -272,15 +294,15 @@ struct ParcelCopyMenu: View {
 
     private var summary: String {
         var fields: [(String, String)] = [
-            ("运单号", parcel.mailNo), ("快递公司", parcel.company), ("状态", parcel.statusText),
+            ("运单号", parcel.mailNo), ("订单号", orderNumber), ("快递公司", parcel.company), ("状态", parcel.statusText),
             ("商品", parcel.title), ("店铺", parcel.shopName ?? ""), ("寄件方", parcel.senderName ?? ""), ("来源", parcel.sourceDesc),
             ("收件人", parcel.receiver), ("收件号码", parcel.receiverPhone ?? ""),
             ("绑定备注", parcel.bindingRemark ?? ""), ("线路", parcel.route),
-            ("收件地址", parcel.detailAddress), ("驿站", parcel.station),
-            ("驿站地址", parcel.stationAddress ?? ""), ("快递员电话", parcel.postmanMobile),
-            ("驿站电话", parcel.stationPhone), ("最新物流", parcel.latest)
+            ("收件地址", parcel.detailAddress), ("驿站", effectiveStation),
+            ("格口", parcel.boxSpot ?? ""), ("驿站地址", effectiveStationAddress),
+            ("快递员电话", parcel.postmanMobile), ("驿站电话", parcel.stationPhone), ("最新物流", parcel.latest)
         ]
-        if !parcel.isSigned { fields.append(("取件码", parcel.pickupCode)) }
+        if !parcel.isSigned { fields.append(("取件码", effectivePickupCode)) }
         return fields.filter { !$0.1.isEmpty }.map { "\($0.0)：\($0.1)" }.joined(separator: "\n")
     }
 }

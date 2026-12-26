@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 import UserNotifications
 
 @MainActor
@@ -25,16 +24,37 @@ final class PackageStore: ObservableObject {
 
     enum Channel: String, CaseIterable, Codable, Identifiable {
         var id: String { rawValue }
-        case cainiao, zto, yto
+        case cainiao, jd, pdd, sf, fc, zto, yto, mi, hw
         var title: String {
-            switch self { case .cainiao: return "菜鸟"; case .zto: return "中通"; case .yto: return "圆通" }
+            switch self {
+            case .cainiao: return "菜鸟"
+            case .jd: return "京东"
+            case .pdd: return "拼多多"
+            case .sf: return "顺丰"
+            case .fc: return "丰巢"
+            case .zto: return "中通"
+            case .yto: return "圆通"
+            case .mi: return "小米"
+            case .hw: return "华为"
+            }
         }
     }
 
     @Published private(set) var accountStates: [Channel: AccountSyncState] = [:]
+    @Published private(set) var lastSyncDates: [Channel: Date] = [:]
     @Published private(set) var accountStatusLoaded = false
     @Published private(set) var accountScope = ""
     private static var generation = 0
+
+    private func updateSyncDates(from snap: Snapshot) {
+        var dates: [Channel: Date] = [:]
+        for channel in Channel.allCases {
+            if let date = snap.channels[channel.rawValue]?.updatedAt {
+                dates[channel] = date
+            }
+        }
+        lastSyncDates = dates
+    }
 
     func reloadAccountStates() async {
         do {
@@ -59,10 +79,13 @@ final class PackageStore: ObservableObject {
         do {
             let keys = try await Self.identities()
             try Self.reconcile(keys)
-            packages = Self.loadCache()
-            lastUpdated = Self.cacheDate
+            let snap = Self.snapshot()
+            packages = Self.merge(snap.channels)
+            lastUpdated = snap.updatedAt
+            updateSyncDates(from: snap)
         } catch {
             packages = []
+            lastSyncDates = [:]
             errorMessage = error.localizedDescription
         }
         await reloadAccountStates()
@@ -104,11 +127,12 @@ final class PackageStore: ObservableObject {
     }
     private static func merge(_ channels: [String: ChannelSnapshot]) -> [ParcelItem] {
         let ca = channels[Channel.cainiao.rawValue]?.packages ?? []
-        let carrier = (channels[Channel.zto.rawValue]?.packages ?? []) + (channels[Channel.yto.rawValue]?.packages ?? [])
+        let otherOrder: [Channel] = [.sf, .jd, .pdd, .mi, .hw, .zto, .yto, .fc]
+        let others = otherOrder.flatMap { channels[$0.rawValue]?.packages ?? [] }
         let received = ParcelMerger.merge(cainiao: ca.filter { $0.isSentParcel != true },
-                                           carriers: carrier.filter { $0.isSentParcel != true })
+                                           carriers: others.filter { $0.isSentParcel != true })
         var sentSeen = Set<String>()
-        let sent = (ca + carrier).filter { $0.isSentParcel == true && sentSeen.insert($0.mailNo.uppercased()).inserted }
+        let sent = (ca + others).filter { $0.isSentParcel == true && sentSeen.insert($0.mailNo.uppercased()).inserted }
         return received + sent
     }
     private static func reconcile(_ keys: [Channel: String]) throws {
@@ -122,12 +146,15 @@ final class PackageStore: ObservableObject {
     private static func identities() async throws -> [Channel: String] {
         var keys: [Channel: String] = [:]
         keys[.cainiao] = await MtopClient.shared.accountIdentity()
+        keys[.jd] = try JDClient.accountIdentity()
+        keys[.pdd] = try PDDClient.accountIdentity()
+        keys[.sf] = try SFClient.accountIdentity()
+        keys[.fc] = try FCClient.accountIdentity()
         let zto = try TokenStore.read(key: "ztoToken")
         if !zto.isEmpty { keys[.zto] = TokenStore.digest(zto) }
-        let yto = try TokenStore.read(key: "ytoToken")
-        if !yto.isEmpty {
-            keys[.yto] = TokenStore.digest(YTOClient.phone.isEmpty ? yto : YTOClient.phone)
-        }
+        keys[.yto] = try YTOClient.accountIdentity()
+        keys[.mi] = try MiStoreClient.accountIdentity()
+        keys[.hw] = try HWStoreClient.accountIdentity()
         return keys
     }
 
@@ -149,12 +176,18 @@ final class PackageStore: ObservableObject {
                 group.addTask {
                     switch channel {
                     case .cainiao: return try await MtopClient.shared.packages()
+                    case .jd: return try await JDClient.shared.parcels()
+                    case .pdd: return try await PDDClient.shared.parcels()
+                    case .sf: return try await SFClient.shared.parcels()
+                    case .fc: return try await FCClient.shared.parcels()
                     case .zto:
                         let result = try await ZTOClient.shared.parcels(days: days)
                         return result.receive + result.sent
                     case .yto:
                         let result = try await YTOClient.shared.parcels()
                         return result.receive + result.sent
+                    case .mi: return try await MiStoreClient.shared.parcels()
+                    case .hw: return try await HWStoreClient.shared.parcels()
                     }
                 }
                 group.addTask {
@@ -260,14 +293,17 @@ final class PackageStore: ObservableObject {
     }
 
     static func notify(old: [ParcelItem], new: [ParcelItem]) {
-        let oldCodes = Dictionary(old.map { ($0.mailNo, $0.pickupCode) },
+        let oldReceived = old.filter { $0.isSentParcel != true }
+        let oldCodes = Dictionary(oldReceived.map { ($0.id.uppercased(), $0.pickupCode) },
                                   uniquingKeysWith: { first, second in
                                       second.isEmpty ? first : second
                                   })
-        let oldArrived = Set(old.filter { $0.isArrived }.map(\.mailNo))
+        let oldArrived = Set(oldReceived.filter { $0.isArrived }.map { $0.id.uppercased() })
         for pkg in new where !pkg.isSigned && pkg.isSentParcel != true {
-            let newCode = !pkg.pickupCode.isEmpty && (oldCodes[pkg.mailNo] ?? "") != pkg.pickupCode
-            let newArrived = pkg.isArrived && !oldArrived.contains(pkg.mailNo)
+            let key = pkg.id.uppercased()
+            guard !key.isEmpty else { continue }
+            let newCode = !pkg.pickupCode.isEmpty && (oldCodes[key] ?? "") != pkg.pickupCode
+            let newArrived = pkg.isArrived && !oldArrived.contains(key)
             guard newCode || newArrived else { continue }
             let content = UNMutableNotificationContent()
             content.title = "包裹到站"
@@ -275,7 +311,7 @@ final class PackageStore: ObservableObject {
                 + (pkg.pickupCode.isEmpty ? " 取件码见短信" : " 取件码 \(pkg.pickupCode)")
                 + (pkg.station.isEmpty ? "" : "（\(pkg.station)）")
             content.sound = .default
-            let req = UNNotificationRequest(identifier: "arrive-\(pkg.mailNo)",
+            let req = UNNotificationRequest(identifier: "arrive-\(key)",
                                             content: content, trigger: nil)
             UNUserNotificationCenter.current().add(req)
         }
@@ -285,14 +321,16 @@ final class PackageStore: ObservableObject {
         do {
             let keys = try await Self.identities()
             try Self.reconcile(keys)
-            packages = Self.loadCache()
-            lastUpdated = Self.cacheDate
+            let snap = Self.snapshot()
+            packages = Self.merge(snap.channels)
+            lastUpdated = snap.updatedAt
+            updateSyncDates(from: snap)
             await reloadAccountStates()
         } catch { errorMessage = error.localizedDescription }
     }
 
     func lastSync(_ channel: Channel) -> Date? {
-        Self.snapshot().channels[channel.rawValue]?.updatedAt
+        lastSyncDates[channel]
     }
 
     init() {
@@ -304,10 +342,13 @@ final class PackageStore: ObservableObject {
         do {
             let keys = try await Self.identities()
             try Self.reconcile(keys)
-            packages = Self.loadCache()
-            lastUpdated = Self.cacheDate
+            let snap = Self.snapshot()
+            packages = Self.merge(snap.channels)
+            lastUpdated = snap.updatedAt
+            updateSyncDates(from: snap)
         } catch {
             packages = []
+            lastSyncDates = [:]
             errorMessage = error.localizedDescription
             return
         }
@@ -325,14 +366,18 @@ final class PackageStore: ObservableObject {
         }
         do {
             let result = try await Self.fetchMerged(only: channel, forceFull: full) { progress in
+                let snap = Self.snapshot()
                 self.packages = progress.packages
                 self.errorMessage = progress.errors.isEmpty ? nil : progress.errors.joined(separator: "\n")
-                self.lastUpdated = Self.cacheDate
+                self.lastUpdated = snap.updatedAt
+                self.updateSyncDates(from: snap)
             }
             try Task.checkCancellation()
+            let snap = Self.snapshot()
             packages = result.packages
             errorMessage = result.errors.isEmpty ? nil : result.errors.joined(separator: "\n")
-            lastUpdated = Self.cacheDate ?? Date()
+            lastUpdated = snap.updatedAt ?? Date()
+            updateSyncDates(from: snap)
         } catch {
             // 页面离开、系统取消及 URLSession -999 均保留旧数据，不生成提示。
             guard !Task.isCancelled, !RequestCancellation.isCancellation(error) else { return }

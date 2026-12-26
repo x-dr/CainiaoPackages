@@ -18,9 +18,10 @@ enum ParcelFilterGroup: String, CaseIterable, Identifiable {
             var kinds = Set<String>()
             let icon = (parcel.sourceIcon ?? "").uppercased()
             let source = (parcel.sourceCode ?? "").uppercased()
-            if ["SEND", "SENDER"].contains(icon) || source == "GENERAL_SENDER" {
+            if parcel.isSentParcel == true || ["SEND", "SENDER"].contains(icon) || source == "GENERAL_SENDER" {
                 kinds.insert("寄件")
-            } else if ["RECEIVE", "RECEIVER"].contains(icon)
+            } else if parcel.isSentParcel == false
+                        || ["RECEIVE", "RECEIVER"].contains(icon)
                         || ["GENERAL_RECEIVER", "STATIONUNTAO"].contains(source)
                         || (["TMALL", "TAOBAO", "XIANYU", "XIAOHONGSHU"].contains(source) && parcel.receiverRelation != nil) {
                 kinds.insert("收件")
@@ -112,8 +113,14 @@ struct ParcelFilter: Equatable {
 /// 包裹所属的登录渠道，与快递公司及电商来源不同。
 enum ParcelAccountSource: String, CaseIterable, Identifiable {
     case cainiao = "菜鸟（淘宝）"
+    case jd = "京东账号"
+    case pdd = "拼多多账号"
+    case sf = "顺丰账号"
+    case fc = "丰巢账号"
     case zto = "中通账号"
     case yto = "圆通账号"
+    case mi = "小米商城"
+    case hw = "华为商城"
     case unknown = "未识别账号"
 
     var id: String { rawValue }
@@ -126,8 +133,14 @@ enum ParcelAccountSource: String, CaseIterable, Identifiable {
         for token in tokens {
             switch token {
             case "菜鸟": result.insert(.cainiao)
+            case "京东": result.insert(.jd)
+            case "拼多多": result.insert(.pdd)
+            case "顺丰": result.insert(.sf)
+            case "丰巢": result.insert(.fc)
             case "中通": result.insert(.zto)
             case "圆通": result.insert(.yto)
+            case "小米", "小米商城": result.insert(.mi)
+            case "华为", "华为商城": result.insert(.hw)
             default: break
             }
         }

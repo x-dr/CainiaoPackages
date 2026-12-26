@@ -37,6 +37,30 @@ enum CarrierSessionStatus {
     static func ytoExpired(httpStatus: Int, code: String, authenticated: Bool) -> Bool {
         authenticated && (httpStatus == 401 || code == "10001")
     }
+
+    static func sfExpired(httpStatus: Int, code: Int?, authenticated: Bool) -> Bool {
+        authenticated && (httpStatus == 401 || code == 121)
+    }
+
+    static func fcExpired(httpStatus: Int, authenticated: Bool) -> Bool {
+        authenticated && httpStatus == 401
+    }
+
+    static func jdExpired(httpStatus: Int, code: String, authenticated: Bool) -> Bool {
+        authenticated && (httpStatus == 401 || code == "3")
+    }
+
+    static func pddExpired(httpStatus: Int, code: String, authenticated: Bool) -> Bool {
+        authenticated && (httpStatus == 401 || ["40001", "43025"].contains(code))
+    }
+
+    static func miExpired(httpStatus: Int, code: String, authenticated: Bool) -> Bool {
+        authenticated && (httpStatus == 401 || code == "10001002")
+    }
+
+    static func hwExpired(httpStatus: Int, code: String, authenticated: Bool) -> Bool {
+        authenticated && (httpStatus == 401 || ["200001", "200002", "200003"].contains(code))
+    }
 }
 
 

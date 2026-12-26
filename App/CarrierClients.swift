@@ -68,10 +68,146 @@ enum TokenStore {
     }
 }
 
-// MARK: - JSON 容错工具
+// MARK: - Cookie 凭据持久化（隔离 Keychain，不写全局共享 WebKit 存储）
 
+struct StoredCookie: Codable, Hashable {
+    var name: String
+    var value: String
+    var domain: String
+    var path: String
+    var isSecure: Bool
+    var isHTTPOnly: Bool
+    var expiresAt: Date?
 
-private func carrierSession() -> URLSession {
+    init(name: String, value: String, domain: String, path: String = "/",
+         isSecure: Bool = true, isHTTPOnly: Bool = false, expiresAt: Date? = nil) {
+        self.name = name
+        self.value = value
+        self.domain = domain
+        self.path = path
+        self.isSecure = isSecure
+        self.isHTTPOnly = isHTTPOnly
+        self.expiresAt = expiresAt
+    }
+
+    init(httpCookie: HTTPCookie) {
+        self.name = httpCookie.name
+        self.value = httpCookie.value
+        self.domain = httpCookie.domain
+        self.path = httpCookie.path
+        self.isSecure = httpCookie.isSecure
+        self.isHTTPOnly = httpCookie.isHTTPOnly
+        self.expiresAt = httpCookie.expiresDate
+    }
+}
+
+struct StoredCookieSession: Codable {
+    let sessionId: String
+    var cookies: [StoredCookie]
+}
+
+enum CookieJarStore {
+    static func normalizedDomain(_ domain: String) -> String {
+        domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+    }
+
+    static func host(_ host: String, matchesDomain domain: String) -> Bool {
+        let h = normalizedDomain(host)
+        let d = normalizedDomain(domain)
+        guard !h.isEmpty, !d.isEmpty else { return false }
+        return h == d || h.hasSuffix("." + d)
+    }
+
+    static func host(_ host: String, in allowedDomains: [String]) -> Bool {
+        allowedDomains.contains { self.host(host, matchesDomain: $0) }
+    }
+
+    static func filter(_ cookies: [StoredCookie], allowedDomains: [String], now: Date = Date()) -> [StoredCookie] {
+        cookies.filter { cookie in
+            guard !cookie.name.isEmpty, !cookie.value.isEmpty, cookie.value != "EXPIRED" else { return false }
+            if let exp = cookie.expiresAt, exp <= now { return false }
+            return host(cookie.domain, in: allowedDomains)
+        }
+    }
+
+    static func cookieHeader(forHost targetHost: String, cookies: [StoredCookie], now: Date = Date()) -> String {
+        var latestByName: [String: String] = [:]
+        var order: [String] = []
+        for cookie in cookies {
+            guard !cookie.name.isEmpty, !cookie.value.isEmpty, cookie.value != "EXPIRED" else { continue }
+            if let exp = cookie.expiresAt, exp <= now { continue }
+            guard host(targetHost, matchesDomain: cookie.domain) else { continue }
+            if latestByName[cookie.name] == nil { order.append(cookie.name) }
+            latestByName[cookie.name] = cookie.value
+        }
+        return order.compactMap { name in latestByName[name].map { "\(name)=\($0)" } }.joined(separator: "; ")
+    }
+
+    static func merge(existing: [StoredCookie], from response: HTTPURLResponse, url: URL,
+                      allowedDomains: [String], now: Date = Date()) -> [StoredCookie] {
+        guard let fields = response.allHeaderFields as? [String: String] else { return existing }
+        let incoming = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
+            .map(StoredCookie.init(httpCookie:))
+            .filter { host($0.domain, in: allowedDomains) }
+        guard !incoming.isEmpty else { return existing }
+        return merge(existing: existing, incoming: incoming, now: now)
+    }
+
+    static func merge(existing: [StoredCookie], incoming: [StoredCookie], now: Date = Date()) -> [StoredCookie] {
+        var result = existing.filter { old in
+            !incoming.contains {
+                $0.name == old.name
+                    && normalizedDomain($0.domain) == normalizedDomain(old.domain)
+                    && $0.path == old.path
+            }
+        }
+        for c in incoming {
+            guard !c.value.isEmpty, c.value != "EXPIRED" else { continue }
+            if let exp = c.expiresAt, exp <= now { continue }
+            result.append(c)
+        }
+        return result
+    }
+
+    static func loadSession(key: String) throws -> StoredCookieSession? {
+        let raw = try TokenStore.read(key: key)
+        guard !raw.isEmpty, let data = raw.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(StoredCookieSession.self, from: data)
+    }
+
+    static func saveSession(_ session: StoredCookieSession, key: String) throws {
+        let data = try JSONEncoder().encode(session)
+        guard let raw = String(data: data, encoding: .utf8) else {
+            throw CarrierError.api("无法编码登录凭据")
+        }
+        try TokenStore.save(raw, key: key)
+    }
+
+    static func parsePastedCookies(_ text: String, domain: String) -> [StoredCookie] {
+        text.components(separatedBy: CharacterSet(charactersIn: ";\n\r"))
+            .map { part -> String in
+                var trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.lowercased().hasPrefix("cookie:") {
+                    trimmed = String(trimmed.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                return trimmed
+            }
+            .compactMap { item -> StoredCookie? in
+                guard let eq = item.firstIndex(of: "=") else { return nil }
+                let name = String(item[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let value = String(item[item.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty, !value.isEmpty,
+                      name.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == "." }) else {
+                    return nil
+                }
+                return StoredCookie(name: name, value: value, domain: domain, path: "/", isSecure: true, isHTTPOnly: true)
+            }
+    }
+}
+
+// MARK: - 网络基础工具
+
+func carrierSession() -> URLSession {
     let cfg = URLSessionConfiguration.ephemeral
     cfg.httpCookieStorage = nil
     cfg.timeoutIntervalForRequest = 20
@@ -90,7 +226,7 @@ private func ytoCookieSession() -> URLSession {
     return URLSession(configuration: cfg)
 }
 
-private func readTransport(_ request: URLRequest, session: URLSession, retry: Bool) async throws -> (Data, URLResponse) {
+func readTransport(_ request: URLRequest, session: URLSession, retry: Bool) async throws -> (Data, URLResponse) {
     var retried = false
     while true {
         try Task.checkCancellation()
@@ -113,8 +249,11 @@ private func readTransport(_ request: URLRequest, session: URLSession, retry: Bo
     }
 }
 
-private let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+
+let mobileSafariUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) "
+    + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"
 
 // MARK: - 中通
 
@@ -140,10 +279,12 @@ actor ZTOClient {
         SessionLedger.reset("zto")
     }
 
-    static func logout() throws {
+    func logout() throws {
         try TokenStore.clear(key: "ztoToken")
-        phone = ""
+        Self.phone = ""
         SessionLedger.reset("zto")
+        detailCache.clear()
+        traceCache.clear()
     }
 
     private func post(_ path: String, body: [String: Any],
@@ -162,7 +303,7 @@ actor ZTOClient {
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         try Task.checkCancellation()
-        let (data, resp) = try await readTransport(req, session: session, retry: ["/Order_GetReceiveList", "/Order_GetList", "/ec/order/queryRecieveOrderListByDc", "/ec/order/orderList"].contains(path))
+        let (data, resp) = try await readTransport(req, session: session, retry: ["/Order_GetReceiveList", "/Order_GetList"].contains(path))
         try Task.checkCancellation()
         guard let http = resp as? HTTPURLResponse else { throw CarrierError.badResponse("中通") }
         if withToken, req.value(forHTTPHeaderField: "x-token") != Self.token {
@@ -363,18 +504,45 @@ actor YTOClient {
     static var token: String { TokenStore.load(key: "ytoToken") }
     static var isLoggedIn: Bool { !token.isEmpty }
     static var phone: String {
-        get { UserDefaults.standard.string(forKey: "ytoPhone") ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: "ytoPhone") }
+        get {
+            let stored = TokenStore.load(key: "ytoPhone")
+            if !stored.isEmpty { return stored }
+            return UserDefaults.standard.string(forKey: "ytoPhone") ?? ""
+        }
+        set {
+            if newValue.isEmpty {
+                try? TokenStore.clear(key: "ytoPhone")
+                UserDefaults.standard.removeObject(forKey: "ytoPhone")
+            } else {
+                try? TokenStore.save(newValue, key: "ytoPhone")
+                UserDefaults.standard.set(newValue, forKey: "ytoPhone")
+            }
+        }
     }
 
-    static func logout() throws {
+    static func accountIdentity() throws -> String? {
+        let token = try TokenStore.read(key: "ytoToken")
+        guard !token.isEmpty else { return nil }
+        let savedKey = try TokenStore.read(key: "ytoAccountKey")
+        if !savedKey.isEmpty { return TokenStore.digest(savedKey) }
+        let currentPhone = Self.phone
+        let anchor = currentPhone.isEmpty ? token : currentPhone
+        try? TokenStore.save(anchor, key: "ytoAccountKey")
+        return TokenStore.digest(anchor)
+    }
+
+    func logout() throws {
         try TokenStore.clear(key: "ytoToken")
-        phone = ""
+        try? TokenStore.clear(key: "ytoPhone")
+        try? TokenStore.clear(key: "ytoAccountKey")
+        UserDefaults.standard.removeObject(forKey: "ytoPhone")
         SessionLedger.reset("yto")
         for cookie in HTTPCookieStorage.shared.cookies ?? [] {
             let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
             if domain == "yto.net.cn" || domain.hasSuffix(".yto.net.cn") { HTTPCookieStorage.shared.deleteCookie(cookie) }
         }
+        warmedUp = false
+        traceCache.clear()
     }
 
     private func request(_ path: String, method: String = "POST",
@@ -390,11 +558,12 @@ actor YTOClient {
         req.setValue("PC", forHTTPHeaderField: "source")
         req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
         req.setValue("https://www.yto.net.cn/", forHTTPHeaderField: "Referer")
+        var requestIdentity: String? = nil
         if withToken {
             let token = try TokenStore.read(key: "ytoToken")
-            guard !token.isEmpty else { throw CarrierError.notLoggedIn("圆通") }
-            let identity = TokenStore.digest(Self.phone.isEmpty ? token : Self.phone)
+            guard !token.isEmpty, let identity = try Self.accountIdentity() else { throw CarrierError.notLoggedIn("圆通") }
             guard SessionLedger.state("yto", identity: identity).canSync else { throw CarrierError.sessionExpired("圆通") }
+            requestIdentity = identity
             req.setValue(token, forHTTPHeaderField: "jwt-token")
         }
         if let body {
@@ -402,15 +571,15 @@ actor YTOClient {
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
         try Task.checkCancellation()
-        let (data, resp) = try await readTransport(req, session: session, retry: ["/Order_GetReceiveList", "/Order_GetList", "/ec/order/queryRecieveOrderListByDc", "/ec/order/orderList"].contains(path))
+        let (data, resp) = try await readTransport(req, session: session, retry: ["/ec/order/queryRecieveOrderListByDc", "/ec/order/orderList"].contains(path))
         try Task.checkCancellation()
         guard let http = resp as? HTTPURLResponse else { throw CarrierError.badResponse("圆通") }
         if CarrierSessionStatus.ytoExpired(httpStatus: http.statusCode, code: "", authenticated: withToken) {
-                if let token = req.value(forHTTPHeaderField: "jwt-token"), token == Self.token {
-                    SessionLedger.record("yto", identity: TokenStore.digest(Self.phone.isEmpty ? token : Self.phone), state: .expired)
-                }
-                throw CarrierError.sessionExpired("圆通")
+            if let token = req.value(forHTTPHeaderField: "jwt-token"), token == Self.token, let identity = requestIdentity {
+                SessionLedger.record("yto", identity: identity, state: .expired)
             }
+            throw CarrierError.sessionExpired("圆通")
+        }
         guard let json = try? JSONSerialization.jsonObject(with: data) else {
             throw CarrierError.badResponse("圆通")
         }
@@ -423,8 +592,8 @@ actor YTOClient {
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             }
             if CarrierSessionStatus.ytoExpired(httpStatus: http.statusCode, code: code, authenticated: withToken) {
-                if let token = req.value(forHTTPHeaderField: "jwt-token"), token == Self.token {
-                    SessionLedger.record("yto", identity: TokenStore.digest(Self.phone.isEmpty ? token : Self.phone), state: .expired)
+                if let token = req.value(forHTTPHeaderField: "jwt-token"), token == Self.token, let identity = requestIdentity {
+                    SessionLedger.record("yto", identity: identity, state: .expired)
                 }
                 throw CarrierError.sessionExpired("圆通")
             }
@@ -436,11 +605,11 @@ actor YTOClient {
             if !okCodes.contains(code) {
                 let message = CarrierJSON.str(dict, "message", "msg")
                 if CarrierSessionStatus.ytoExpired(httpStatus: http.statusCode, code: code, authenticated: withToken) {
-                if let token = req.value(forHTTPHeaderField: "jwt-token"), token == Self.token {
-                    SessionLedger.record("yto", identity: TokenStore.digest(Self.phone.isEmpty ? token : Self.phone), state: .expired)
+                    if let token = req.value(forHTTPHeaderField: "jwt-token"), token == Self.token, let identity = requestIdentity {
+                        SessionLedger.record("yto", identity: identity, state: .expired)
+                    }
+                    throw CarrierError.sessionExpired("圆通")
                 }
-                throw CarrierError.sessionExpired("圆通")
-            }
                 throw CarrierError.api("圆通\(path) 返回 \(code) \(message)")
             }
         }
@@ -460,12 +629,15 @@ actor YTOClient {
     /// 首次先访问官网首页拿 WAF 会话 cookie，再取图，保证与发码同一会话。
     func captcha() async throws -> (image: Data, randValue: String) {
         if !warmedUp {
-            warmedUp = true
             if let url = URL(string: base + "/") {
                 var req = URLRequest(url: url)
                 req.httpShouldHandleCookies = true
                 req.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
-                _ = try? await session.data(for: req)
+                if let (_, resp) = try? await session.data(for: req),
+                   let http = resp as? HTTPURLResponse,
+                   (200..<400).contains(http.statusCode) {
+                    warmedUp = true
+                }
             }
         }
         let (json, _) = try await request("/ec/user/vcode", method: "GET", withToken: false)
@@ -503,7 +675,9 @@ actor YTOClient {
         }
         try TokenStore.save(token, key: "ytoToken")
         Self.phone = phone
+        try TokenStore.save(phone.isEmpty ? token : phone, key: "ytoAccountKey")
         SessionLedger.reset("yto")
+        traceCache.clear()
     }
 
     func parcels() async throws -> (receive: [ParcelItem], sent: [ParcelItem]) {
@@ -574,114 +748,6 @@ actor YTOClient {
     }
 
     private static func parse(_ item: [String: Any], sent: Bool) -> ParcelItem? {
-        let mailNo = CarrierJSON.str(item, "mailNo", "waybillNo", "billCode")
-        guard !mailNo.isEmpty else { return nil }
-        let track = CarrierJSON.dict(item["trackInfoDto"])
-        let opCode = CarrierJSON.str(track, "opCode")
-        var status = CarrierJSON.str(item, "orderStatusName", "statusName", "status")
-        var statusCode = ""
-        switch opCode {
-        case "751":
-            status = "待取件"; statusCode = "ARRIVED"
-        case "745", "311", "310":
-            status = "已签收"; statusCode = "SIGN"
-        case "710", "741", "746":
-            if status.isEmpty { status = "派送中" }
-            statusCode = "DELIVERING"
-        default:
-            if status.contains("签收") { statusCode = "SIGN" }
-        }
-        if status.isEmpty { status = "运输中" }
-        let senderCity = CarrierJSON.str(item, "senderCityName", "senderCity")
-        let receiverCity = CarrierJSON.str(item, "receiverCityName", "receiverCity")
-        var parcel = ParcelItem(
-            mailNo: mailNo,
-            company: "圆通速递",
-            status: status,
-            title: CarrierJSON.str(item, "goodsName", "itemName", "title"),
-            station: CarrierJSON.str(item, "stationName"),
-            pickupCode: "",
-            statusCode: statusCode,
-            receiver: CarrierJSON.str(item, "receiverName"),
-            latest: CarrierJSON.str(track, "description", "desc"),
-            time: CarrierJSON.str(track, "opTime", "time"),
-            route: [senderCity, receiverCity].filter { !$0.isEmpty }.joined(separator: " → "),
-            consignDate: CarrierJSON.str(item, "orderCreateTime", "canvassTime", "createTime")
-        )
-        parcel.sourceDesc = "圆通"
-        parcel.carrierSource = "圆通"
-        parcel.isSentParcel = sent
-        if sent {
-            parcel.sourceCode = "GENERAL_SENDER"
-            parcel.sourceIcon = "SEND"
-        }
-        return parcel
-    }
-}
-
-// MARK: - 合并
-
-enum ParcelMerger {
-    /// 菜鸟为主，中通/圆通补漏：同单号补取件码/驿站/最新物流，漏件直接新增。
-    static func merge(cainiao: [ParcelItem],
-                      carriers: [ParcelItem]) -> [ParcelItem] {
-        var byMailNo: [String: ParcelItem] = [:]
-        var order: [String] = []
-        for parcel in cainiao {
-            var p = parcel
-            if p.carrierSource == nil { p.carrierSource = "菜鸟" }
-            let key = p.mailNo.uppercased()
-            if byMailNo[key] == nil { order.append(key) }
-            byMailNo[key] = p
-        }
-        for carrier in carriers where carrier.isSentParcel != true {
-            let key = carrier.mailNo.uppercased()
-            guard var existing = byMailNo[key] else {
-                order.append(key)
-                byMailNo[key] = carrier
-                continue
-            }
-            // 同单号：承运商数据补菜鸟缺口
-            if existing.pickupCode.isEmpty && !carrier.pickupCode.isEmpty {
-                existing.pickupCode = carrier.pickupCode
-                existing.codeHidden = false
-            }
-            if existing.station.isEmpty { existing.station = carrier.station }
-            if existing.stationAddress == nil { existing.stationAddress = carrier.stationAddress }
-            if existing.latest.isEmpty { existing.latest = carrier.latest }
-            if existing.time.isEmpty { existing.time = carrier.time }
-            if existing.company.isEmpty { existing.company = carrier.company }
-            if existing.receiver.isEmpty { existing.receiver = carrier.receiver }
-            if existing.senderName == nil { existing.senderName = carrier.senderName }
-            if existing.courierName == nil { existing.courierName = carrier.courierName }
-            if existing.orderCreatedAt == nil { existing.orderCreatedAt = carrier.orderCreatedAt }
-            if existing.stationPhone.isEmpty { existing.stationPhone = carrier.stationPhone }
-            if existing.postmanMobile.isEmpty { existing.postmanMobile = carrier.postmanMobile }
-            if existing.signedDate.isEmpty && carrier.isSigned { existing.signedDate = carrier.signedDate }
-            if existing.receiverPhone == nil { existing.receiverPhone = carrier.receiverPhone }
-            if existing.sourceDesc.isEmpty { existing.sourceDesc = carrier.sourceDesc }
-            // 菜鸟没标亲友但承运商说是第三人收件时，补亲友标记与标签
-            if !existing.isFriend && carrier.isFriend {
-                existing.isFriend = true
-                if existing.receiverRelation == nil { existing.receiverRelation = "1" }
-            }
-            if existing.bindingRemark == nil { existing.bindingRemark = carrier.bindingRemark }
-            if existing.route.isEmpty { existing.route = carrier.route }
-            if !existing.isSigned && carrier.isSigned {
-                existing.status = carrier.status
-                existing.statusCode = carrier.statusCode
-                existing.pickupCode = ""
-                existing.codeHidden = false
-            } else if existing.status.isEmpty {
-                existing.status = carrier.status
-                existing.statusCode = carrier.statusCode
-            }
-            let source = carrier.carrierSource ?? carrier.sourceDesc
-            if let current = existing.carrierSource, !current.contains(source) {
-                existing.carrierSource = current + "+" + source
-            }
-            byMailNo[key] = existing
-        }
-        return order.compactMap { byMailNo[$0] }
+        YTOParcelParser.parse(item, sent: sent)
     }
 }
