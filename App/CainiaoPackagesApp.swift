@@ -14,6 +14,7 @@ struct CainiaoPackagesApp: App {
     var body: some Scene {
         WindowGroup {
             PackageListView()
+                .tint(ParcelAppearance.brand)
         }
         .onChange(of: scenePhase) { phase in
             if phase == .background {

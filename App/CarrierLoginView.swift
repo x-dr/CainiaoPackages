@@ -96,100 +96,63 @@ struct AccountsView: View {
     @AppStorage("compactParcelRows") private var compactParcelRows = false
     @AppStorage("groupPickupByStation") private var groupPickupByStation = false
 
+    private var connectedCount: Int {
+        store.accountStates.values.filter { $0.hasCredentials }.count
+    }
+
+    private var canSyncAny: Bool {
+        store.accountStates.values.contains(where: { $0.canSync })
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("连接你的快递账号")
-                            .font(.title2.weight(.bold))
-                        Text("各平台独立管理，仅同步可用的账号，按运单号自动合并去重。")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
+                VStack(alignment: .leading, spacing: 18) {
+                    syncOverviewCard
 
-                    VStack(alignment: .leading, spacing: 0) {
-                        accountRow(.cainiao, title: "淘宝 / 菜鸟", subtitle: "收件 · 亲友件 · 取件码",
-                                   symbol: "bag.fill", color: .orange, phone: "")
-                        Divider().padding(.leading, 66)
-                        accountRow(.jd, title: "京东", subtitle: "京东快递 · 订单 · 取件码",
-                                   symbol: "cart.fill", color: .red, phone: "")
-                        Divider().padding(.leading, 66)
-                        accountRow(.pdd, title: "拼多多", subtitle: "订单 · 多多驿站取件码",
-                                   symbol: "tag.fill", color: .pink, phone: "")
-                        Divider().padding(.leading, 66)
-                        accountRow(.sf, title: "顺丰速运", subtitle: "近 60 件我收运单 · 实时轨迹",
-                                   symbol: "hare.fill", color: .primary, phone: "")
-                        Divider().padding(.leading, 66)
-                        accountRow(.fc, title: "丰巢", subtitle: "快递柜待取件 · 取件码与格口",
-                                   symbol: "archivebox.fill", color: .green, phone: FCClient.phone)
-                    }
-                    .background(ParcelAppearance.card, in: RoundedRectangle(cornerRadius: 18))
-
-                    VStack(alignment: .leading, spacing: 0) {
-                        accountRow(.zto, title: "中通快递", subtitle: "收件 · 寄件 · 亲友件",
-                                   symbol: "shippingbox.fill", color: .blue, phone: ZTOClient.phone)
-                        Divider().padding(.leading, 66)
-                        accountRow(.yto, title: "圆通速递", subtitle: "收件 · 寄件",
-                                   symbol: "shippingbox.fill", color: .purple, phone: YTOClient.phone)
-                        Divider().padding(.leading, 66)
-                        accountRow(.mi, title: "小米商城", subtitle: "官方商城订单 · 补全商品名图",
-                                   symbol: "iphone", color: .orange, phone: "")
-                        Divider().padding(.leading, 66)
-                        accountRow(.hw, title: "华为商城", subtitle: "官方商城订单 · 补全商品名图",
-                                   symbol: "laptopcomputer", color: .red, phone: "")
-                    }
-                    .background(ParcelAppearance.card, in: RoundedRectangle(cornerRadius: 18))
-
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            Label("包裹同步", systemImage: "arrow.triangle.2.circlepath")
-                                .font(.headline)
-                            Spacer()
-                            if store.isLoading { ProgressView() }
-                            else if store.accountStates.values.contains(where: { $0.canSync }) {
-                                Menu {
-                                    Button("同步全部账号") { Task { await store.refresh() } }
-                                    Button("完整同步（180 天）") { Task { await store.refresh(full: true) } }
-                                } label: { Text("同步") }
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(minHeight: 44)
-                            }
+                    VStack(alignment: .leading, spacing: 10) {
+                        ParcelSectionHeader(title: "电商平台", count: 5, symbol: "bag.fill", accent: ParcelAppearance.brand)
+                        VStack(alignment: .leading, spacing: 0) {
+                            accountRow(.cainiao, title: "淘宝 / 菜鸟", subtitle: "收件 · 亲友件 · 取件码", phone: "")
+                            Divider().overlay(ParcelAppearance.divider).padding(.leading, 68)
+                            accountRow(.jd, title: "京东", subtitle: "京东快递 · 订单 · 取件码", phone: "")
+                            Divider().overlay(ParcelAppearance.divider).padding(.leading, 68)
+                            accountRow(.pdd, title: "拼多多", subtitle: "订单 · 多多驿站取件码", phone: "")
+                            Divider().overlay(ParcelAppearance.divider).padding(.leading, 68)
+                            accountRow(.mi, title: "小米商城", subtitle: "官方商城订单 · 补全商品名图", phone: "")
+                            Divider().overlay(ParcelAppearance.divider).padding(.leading, 68)
+                            accountRow(.hw, title: "华为商城", subtitle: "官方商城订单 · 补全商品名图", phone: "")
                         }
-                        Text("按运单号、订单号与丰巢取件码合并去重。未登录或已确认过期的平台不会发起列表同步请求。")
-                            .font(.footnote).foregroundStyle(.secondary)
-                        if let last = store.lastUpdated {
-                            Label {
-                                Text("最近同步：" + last.formatted(
-                                    .dateTime.month().day().hour().minute().locale(Locale(identifier: "zh_CN"))))
-                            } icon: {
-                                Image(systemName: "clock")
-                            }
-                            .font(.footnote).foregroundStyle(.secondary)
-                        }
-                        Divider()
-                        Label("浏览偏好", systemImage: "list.bullet")
-                            .font(.headline)
-                        Toggle("紧凑显示已签收包裹", isOn: $compactParcelRows)
-                        Toggle("待取件按驿站分组", isOn: $groupPickupByStation)
-                        Divider()
-                        Label("隐私与安全", systemImage: "lock.shield")
-                            .font(.headline)
-                        Text("各平台凭据仅保存在本机 Keychain（淘宝保存在本机 WebKit），仅向对应官方域名发送。待验证不代表已登录；同步失败不会自动清除凭据。")
-                            .font(.footnote).foregroundStyle(.secondary)
+                        .parcelCard()
                     }
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(ParcelAppearance.card, in: RoundedRectangle(cornerRadius: 18))
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        ParcelSectionHeader(title: "快递与驿站", count: 4, symbol: "shippingbox.fill", accent: ParcelAppearance.statusReady)
+                        VStack(alignment: .leading, spacing: 0) {
+                            accountRow(.sf, title: "顺丰速运", subtitle: "近 60 件我收运单 · 实时轨迹", phone: "")
+                            Divider().overlay(ParcelAppearance.divider).padding(.leading, 68)
+                            accountRow(.fc, title: "丰巢", subtitle: "快递柜待取件 · 取件码与格口", phone: FCClient.phone)
+                            Divider().overlay(ParcelAppearance.divider).padding(.leading, 68)
+                            accountRow(.zto, title: "中通快递", subtitle: "收件 · 寄件 · 亲友件", phone: ZTOClient.phone)
+                            Divider().overlay(ParcelAppearance.divider).padding(.leading, 68)
+                            accountRow(.yto, title: "圆通速递", subtitle: "收件 · 寄件", phone: YTOClient.phone)
+                        }
+                        .parcelCard()
+                    }
+
+                    preferencesCard
+                    privacyCard
                 }
-                .padding(16)
+                .padding(ParcelAppearance.screenPadding)
+                .padding(.bottom, 16)
             }
-            .background(ParcelAppearance.canvas)
+            .background(ParcelAppearance.canvas.ignoresSafeArea())
             .navigationTitle("账号管理")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }.fontWeight(.semibold)
+                    Button("完成") { dismiss() }
+                        .fontWeight(.semibold)
                 }
             }
             .task { await store.reloadAccountStates() }
@@ -227,6 +190,160 @@ struct AccountsView: View {
         }
     }
 
+    // MARK: - Overview, Preferences & Privacy Cards
+
+    private var syncOverviewCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("已连接 \(connectedCount) / \(PackageStore.Channel.allCases.count) 个渠道")
+                        .font(.headline)
+                        .monospacedDigit()
+                        .foregroundStyle(.primary)
+                    Text("各平台独立管理，按运单号、订单号与取件码自动合并去重。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+            }
+
+            // Clean progress bar showing connected ratio
+            GeometryReader { geo in
+                let ratio = CGFloat(connectedCount) / CGFloat(max(PackageStore.Channel.allCases.count, 1))
+                ZStack(alignment: .leading) {
+                    Capsule().fill(ParcelAppearance.muted)
+                    Capsule()
+                        .fill(ParcelAppearance.brand)
+                        .frame(width: max(connectedCount > 0 ? 10 : 0, geo.size.width * ratio))
+                }
+            }
+            .frame(height: 6)
+            .accessibilityHidden(true)
+
+            if !store.expiredChannels.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(ParcelAppearance.statusAmber)
+                        .accessibilityHidden(true)
+                    Text("\(store.expiredChannels.map(\.title).joined(separator: "、"))登录已过期，请重新登录恢复同步。")
+                        .font(.caption)
+                        .foregroundStyle(ParcelAppearance.statusAmber)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(ParcelAppearance.statusAmberSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            if let last = store.lastUpdated {
+                HStack(spacing: 5) {
+                    Image(systemName: "clock")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                    Text("最近同步：" + last.formatted(.dateTime.month().day().hour().minute().locale(Locale(identifier: "zh_CN"))))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if canSyncAny {
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await store.refresh() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if store.isLoading {
+                                ProgressView().tint(.white)
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                            }
+                            Text(store.isLoading ? "同步中…" : "同步全部账号")
+                        }
+                    }
+                    .buttonStyle(ParcelPrimaryButtonStyle())
+                    .disabled(store.isLoading)
+
+                    Button {
+                        Task { await store.refresh(full: true) }
+                    } label: {
+                        Text("180 天")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(ParcelAppearance.brand)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 48)
+                            .background(ParcelAppearance.brandSoft, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    }
+                    .buttonStyle(ParcelPressButtonStyle(scale: 0.97))
+                    .disabled(store.isLoading)
+                    .accessibilityLabel("完整同步 180 天")
+                }
+            }
+        }
+        .padding(16)
+        .parcelCard()
+    }
+
+    private var preferencesCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ParcelSectionHeader(title: "浏览偏好", symbol: "slider.horizontal.3", accent: .secondary)
+            VStack(alignment: .leading, spacing: 0) {
+                Toggle(isOn: $compactParcelRows) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("紧凑显示已签收包裹")
+                            .font(.subheadline.weight(.medium))
+                        Text("折叠已签收详情，列表一屏可浏览更多记录")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 10)
+
+                Divider().overlay(ParcelAppearance.divider)
+
+                Toggle(isOn: $groupPickupByStation) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("待取件按驿站分组")
+                            .font(.subheadline.weight(.medium))
+                        Text("将同一菜鸟驿站或快递柜的待取包裹归为一组")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 10)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 4)
+            .parcelCard()
+        }
+    }
+
+    private var privacyCard: some View {
+        HStack(alignment: .top, spacing: 11) {
+            Image(systemName: "lock.shield.fill")
+                .font(.title3)
+                .foregroundStyle(ParcelAppearance.brand)
+                .padding(.top, 1)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("本地隐私保护")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text("各平台凭据仅保存在本机 Keychain（淘宝保存在本机 WebKit），仅向对应官方域名发送。待验证不代表已登录；同步失败不会自动清除凭据。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .parcelCard()
+    }
+
+    // MARK: - Account Row
+
     private func changed(_ channel: PackageStore.Channel) {
         Task { await store.accountDidChange(channel) }
     }
@@ -238,75 +355,156 @@ struct AccountsView: View {
 
     private func statusColor(_ state: AccountSyncState) -> Color {
         switch state {
-        case .verified: return .green
-        case .expired, .failed: return .orange
-        case .notLoggedIn, .saved: return .secondary
+        case .verified: return ParcelAppearance.statusReady
+        case .expired: return ParcelAppearance.statusAmber
+        case .failed: return ParcelAppearance.statusDanger
+        case .saved: return ParcelAppearance.brand
+        case .notLoggedIn: return .secondary
         }
     }
 
-    private func accountRow(_ channel: PackageStore.Channel, title: String, subtitle: String,
-                            symbol: String, color: Color, phone: String) -> some View {
+    private func statusSymbol(_ state: AccountSyncState) -> String {
+        switch state {
+        case .verified: return "checkmark.circle.fill"
+        case .expired: return "exclamationmark.circle.fill"
+        case .failed: return "xmark.circle.fill"
+        case .saved: return "clock.fill"
+        case .notLoggedIn: return "circle"
+        }
+    }
+
+    private func accountRow(_ channel: PackageStore.Channel, title: String, subtitle: String, phone: String) -> some View {
         let state = store.accountStates[channel]
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 12) {
+        let color = ParcelAppearance.channelColor(channel)
+        let symbol = ParcelAppearance.channelSymbol(channel)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
                 Image(systemName: symbol)
-                    .font(.title3.weight(.semibold))
+                    .font(.body.weight(.semibold))
                     .foregroundStyle(color)
                     .frame(width: 42, height: 42)
-                    .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                    .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title).font(.headline)
-                    Text(subtitle).font(.footnote).foregroundStyle(.secondary)
-                    if state?.hasCredentials == true, let date = store.lastSync(channel) {
-                        Text("同步：" + date.formatted(date: .abbreviated, time: .shortened))
-                            .font(.caption2).foregroundStyle(.secondary)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        if let state, state != .notLoggedIn {
+                            HStack(spacing: 3) {
+                                Image(systemName: statusSymbol(state))
+                                    .font(.caption2)
+                                    .accessibilityHidden(true)
+                                Text(state.title)
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .foregroundStyle(statusColor(state))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(statusColor(state).opacity(0.12), in: Capsule())
+                        }
                     }
-                    if state?.hasCredentials == true, phone.count >= 7 {
-                        Text(String(phone.prefix(3)) + "****" + String(phone.suffix(4)))
-                            .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    if state?.hasCredentials == true {
+                        HStack(spacing: 8) {
+                            if phone.count >= 7 {
+                                Text(String(phone.prefix(3)) + "****" + String(phone.suffix(4)))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let date = store.lastSync(channel) {
+                                Text("同步 " + date.formatted(date: .abbreviated, time: .shortened))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
                     }
                 }
+
                 Spacer(minLength: 4)
+
+                // Clean, uncluttered action controls
                 if let state {
-                    Label(state.title, systemImage: state == .expired ? "exclamationmark.circle.fill" : (state == .verified ? "checkmark.circle.fill" : "circle"))
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(statusColor(state))
-                        .fixedSize(horizontal: false, vertical: true)
+                    if !state.hasCredentials {
+                        Button("登录") { activeLogin = channel }
+                            .buttonStyle(ParcelTonalButtonStyle(tint: ParcelAppearance.brand))
+                    } else if state == .expired {
+                        HStack(spacing: 6) {
+                            Button("重登") { activeLogin = channel }
+                                .buttonStyle(ParcelTonalButtonStyle(tint: ParcelAppearance.statusAmber))
+                            Menu {
+                                Button("重新登录") { activeLogin = channel }
+                                Button("退出登录", role: .destructive) { requestLogout(channel) }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 40, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityLabel("\(title)更多账号操作")
+                        }
+                    } else {
+                        HStack(spacing: 4) {
+                            if state.canSync {
+                                Button {
+                                    Task { await store.refresh(channel: channel) }
+                                } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(store.isLoading ? Color.secondary : ParcelAppearance.brand)
+                                        .frame(width: 40, height: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("仅同步" + channel.title)
+                                .disabled(store.isLoading)
+                            }
+                            Menu {
+                                if state.canSync {
+                                    Button {
+                                        Task { await store.refresh(channel: channel) }
+                                    } label: { Label("立即同步", systemImage: "arrow.clockwise") }
+                                        .disabled(store.isLoading)
+                                }
+                                Button {
+                                    activeLogin = channel
+                                } label: { Label("重新登录", systemImage: "arrow.right.circle") }
+                                Button(role: .destructive) {
+                                    requestLogout(channel)
+                                } label: { Label("退出登录", systemImage: "rectangle.portrait.and.arrow.right") }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 40, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityLabel("\(title)账号选项")
+                        }
+                    }
                 } else {
-                    ProgressView().accessibilityLabel("检查本机凭据")
+                    ProgressView()
+                        .accessibilityLabel("检查本机凭据")
                 }
             }
+
             if state == .expired {
                 Text("登录已失效，同步已暂停。重新登录即可恢复。")
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.caption)
+                    .foregroundStyle(ParcelAppearance.statusAmber)
                     .padding(.leading, 54)
             }
-            HStack(spacing: 12) {
-                Spacer(minLength: 0)
-                if let state, state.hasCredentials {
-                    Button("退出", role: .destructive) { requestLogout(channel) }
-                        .font(.subheadline)
-                        .buttonStyle(.borderless)
-                        .frame(minHeight: 44)
-                }
-                if state?.canSync == true {
-                    Button {
-                        Task { await store.refresh(channel: channel) }
-                    } label: { Image(systemName: "arrow.clockwise") }
-                    .accessibilityLabel("仅同步" + channel.title)
-                    .disabled(store.isLoading)
-                }
-                Button(state?.hasCredentials == true ? "重新登录" : "登录") { activeLogin = channel }
-                    .font(.subheadline.weight(.semibold))
-                    .buttonStyle(.bordered)
-                    .tint(state == .expired ? Color.orange : Color.accentColor)
-                    .frame(minHeight: 44)
-                    .disabled(state == nil)
-            }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
     }
 }
 
@@ -363,13 +561,24 @@ struct PlatformWebLoginView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Text(hint)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(ParcelAppearance.canvas)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(ParcelAppearance.brand)
+                        .padding(.top, 1)
+                        .accessibilityHidden(true)
+                    Text(hint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(ParcelAppearance.canvas)
+
+                Divider().overlay(ParcelAppearance.divider)
+
                 EphemeralWebView(initialURL: initialURL, box: box)
             }
             .navigationTitle(title)
@@ -411,6 +620,51 @@ struct PlatformWebLoginView: View {
     }
 }
 
+// MARK: - Shared Auth Field Helper
+
+private struct AuthFieldContainer<Content: View>: View {
+    let icon: String
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .frame(width: 20)
+                .accessibilityHidden(true)
+            content()
+        }
+        .padding(.horizontal, 14)
+        .frame(minHeight: 48)
+        .background(ParcelAppearance.subtleInset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(ParcelAppearance.cardBorder, lineWidth: 0.75)
+        )
+    }
+}
+
+private struct AuthErrorBanner: View {
+    let message: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.subheadline)
+                .foregroundStyle(ParcelAppearance.statusDanger)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(ParcelAppearance.statusDanger)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ParcelAppearance.statusDangerSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
+
 // MARK: - 拼多多登录（官方网页 + 粘贴 Cookie 双模式）
 
 struct PDDLoginView: View {
@@ -425,47 +679,80 @@ struct PDDLoginView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("官方网页登录") {
-                    Text("在拼多多官方网页点「手机登录」完成登录，看到订单页后点右上角「登录完成」。网页登录可能会使本机拼多多 App 退出登录。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button("打开拼多多网页登录") { showWeb = true }
-                }
-                Section("粘贴 Cookie（不挤掉拼多多 App）") {
-                    Text("支持抓包请求头 Cookie、AccessToken、Set-Cookie、cURL、JSON（如 Cookie-Editor）、Netscape 或单独的 PDDAccessToken 值。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    TextEditor(text: $pastedCookie)
-                        .font(.caption.monospaced())
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .focused($editorFocused)
-                        .frame(minHeight: 96)
-                    if let error {
-                        Text(error)
-                            .font(.footnote)
-                            .foregroundStyle(.red)
-                    }
-                    HStack(spacing: 12) {
-                        Button("从剪贴板粘贴") {
-                            pasteFromClipboard()
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(busy)
-                        Spacer()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("官方网页登录")
+                            .font(.headline)
+                        Text("在拼多多官方网页点「手机登录」完成登录，看到订单页后点右上角「登录完成」。网页登录可能会使本机拼多多 App 退出登录。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                         Button {
-                            Task { await importCookie() }
+                            showWeb = true
                         } label: {
-                            if busy {
-                                ProgressView()
-                            } else {
-                                Text("导入 Cookie")
+                            HStack(spacing: 6) {
+                                Image(systemName: "safari")
+                                Text("打开拼多多网页登录")
                             }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(busy || pastedCookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .buttonStyle(ParcelPrimaryButtonStyle())
                     }
+                    .padding(16)
+                    .parcelCard()
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("粘贴 Cookie（不挤掉拼多多 App）")
+                            .font(.headline)
+                        Text("支持抓包请求头 Cookie、AccessToken、Set-Cookie、cURL、JSON（如 Cookie-Editor）、Netscape 或单独的 PDDAccessToken 值。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        TextEditor(text: $pastedCookie)
+                            .font(.caption.monospaced())
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .focused($editorFocused)
+                            .scrollContentBackground(.hidden)
+                            .padding(10)
+                            .frame(minHeight: 112)
+                            .background(ParcelAppearance.subtleInset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(editorFocused ? ParcelAppearance.brand : ParcelAppearance.cardBorder, lineWidth: editorFocused ? 1.2 : 0.75)
+                            )
+
+                        if let error {
+                            AuthErrorBanner(message: error)
+                        }
+
+                        HStack(spacing: 10) {
+                            Button("从剪贴板粘贴") {
+                                pasteFromClipboard()
+                            }
+                            .buttonStyle(ParcelTonalButtonStyle(tint: ParcelAppearance.brand))
+                            .disabled(busy)
+
+                            Button {
+                                Task { await importCookie() }
+                            } label: {
+                                if busy {
+                                    ProgressView().tint(.white)
+                                } else {
+                                    Text("导入 Cookie")
+                                }
+                            }
+                            .buttonStyle(ParcelPrimaryButtonStyle())
+                            .disabled(busy || pastedCookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                    .padding(16)
+                    .parcelCard()
                 }
+                .padding(ParcelAppearance.screenPadding)
             }
+            .background(ParcelAppearance.canvas.ignoresSafeArea())
             .navigationTitle("登录拼多多")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -531,44 +818,72 @@ struct FCLoginView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("手机号") {
-                    TextField("手机号", text: PhoneInput.phoneBinding($phone))
-                        .keyboardType(.phonePad)
-                        .textContentType(.telephoneNumber)
-                        .disabled(busy)
-                    Text("仅用于接收丰巢登录短信验证码，凭据保存在本机 Keychain。若丰巢要求滑块验证，请稍后再试。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Section("短信验证码") {
-                    Button(countdown > 0 ? "\(countdown) 秒后可重发"
-                           : (pending != nil ? "重新发送短信" : "发送短信验证码")) {
-                        Task { await sendSMS() }
-                    }
-                    .disabled(busy || countdown > 0 || phone.count != 11)
-                    if pending != nil {
-                        Text("短信已发送，请输入验证码完成登录。")
-                            .font(.caption).foregroundStyle(.green)
-                    }
-                    TextField("短信验证码", text: PhoneInput.digitsBinding($smsCode, limit: 8))
-                        .keyboardType(.numberPad)
-                        .textContentType(.oneTimeCode)
-                        .disabled(busy)
-                    Button {
-                        Task { await login() }
-                    } label: {
-                        if busy {
-                            HStack { ProgressView(); Text("处理中…") }
-                        } else {
-                            Text("登录")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("丰巢短信登录")
+                            .font(.headline)
+                        Text("仅用于接收丰巢登录短信验证码，凭据保存在本机 Keychain。若丰巢要求滑块验证，请稍后再试。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        AuthFieldContainer(icon: "iphone") {
+                            TextField("11 位手机号", text: PhoneInput.phoneBinding($phone))
+                                .keyboardType(.phonePad)
+                                .textContentType(.telephoneNumber)
+                                .disabled(busy)
                         }
+
+                        HStack(spacing: 10) {
+                            AuthFieldContainer(icon: "number") {
+                                TextField("短信验证码", text: PhoneInput.digitsBinding($smsCode, limit: 8))
+                                    .keyboardType(.numberPad)
+                                    .textContentType(.oneTimeCode)
+                                    .disabled(busy)
+                            }
+
+                            Button(countdown > 0 ? "\(countdown)s"
+                                   : (pending != nil ? "重新发送" : "获取验证码")) {
+                                Task { await sendSMS() }
+                            }
+                            .buttonStyle(ParcelTonalButtonStyle(tint: ParcelAppearance.brand))
+                            .disabled(busy || countdown > 0 || phone.count != 11)
+                            .fixedSize()
+                        }
+
+                        if pending != nil {
+                            HStack(spacing: 6) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .accessibilityHidden(true)
+                                Text("短信已发送，请输入验证码完成登录。")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .foregroundStyle(ParcelAppearance.statusReady)
+                        }
+
+                        if let error {
+                            AuthErrorBanner(message: error)
+                        }
+
+                        Button {
+                            Task { await login() }
+                        } label: {
+                            HStack(spacing: 8) {
+                                if busy { ProgressView().tint(.white) }
+                                Text(busy ? "处理中…" : "登录丰巢")
+                            }
+                        }
+                        .buttonStyle(ParcelPrimaryButtonStyle())
+                        .disabled(busy || pending == nil || smsCode.isEmpty)
                     }
-                    .disabled(busy || pending == nil || smsCode.isEmpty)
+                    .padding(16)
+                    .parcelCard()
                 }
-                if let error {
-                    Section { Text(error).foregroundStyle(.red) }
-                }
+                .padding(ParcelAppearance.screenPadding)
             }
+            .background(ParcelAppearance.canvas.ignoresSafeArea())
             .navigationTitle("登录丰巢")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -632,38 +947,65 @@ struct ZTOLoginView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("密码登录（免滑块，推荐）") {
-                    TextField("手机号", text: Binding(
-                        get: { phone },
-                        set: {
-                            phone = PhoneInput.normalizePhone($0)
-                            phoneEdited = true
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("密码登录（免滑块，推荐）")
+                            .font(.headline)
+
+                        AuthFieldContainer(icon: "iphone") {
+                            TextField("11 位手机号", text: Binding(
+                                get: { phone },
+                                set: {
+                                    phone = PhoneInput.normalizePhone($0)
+                                    phoneEdited = true
+                                }
+                            ))
+                            .keyboardType(.phonePad)
+                            .textContentType(.telephoneNumber)
+                            .disabled(busy)
                         }
-                    ))
-                    .keyboardType(.phonePad)
-                    .textContentType(.telephoneNumber)
-                    SecureField("中通账号密码", text: $password)
-                    Button {
-                        Task { await login() }
-                    } label: {
-                        if busy {
-                            HStack { ProgressView(); Text("登录中…") }
-                        } else {
-                            Text("登录")
+
+                        AuthFieldContainer(icon: "lock") {
+                            SecureField("中通账号密码", text: $password)
+                                .disabled(busy)
                         }
+
+                        if let error {
+                            AuthErrorBanner(message: error)
+                        }
+
+                        Button {
+                            Task { await login() }
+                        } label: {
+                            HStack(spacing: 8) {
+                                if busy { ProgressView().tint(.white) }
+                                Text(busy ? "登录中…" : "登录中通")
+                            }
+                        }
+                        .buttonStyle(ParcelPrimaryButtonStyle())
+                        .disabled(busy || phone.count != 11 || password.isEmpty)
                     }
-                    .disabled(busy || phone.count != 11 || password.isEmpty)
+                    .padding(16)
+                    .parcelCard()
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("官网短信登录")
+                            .font(.headline)
+                        Text("中通发短信前要过滑块验证码，请在官网页面完成登录，完成后点右上角「完成」自动取登录态。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("打开中通官网登录") { showWeb = true }
+                            .buttonStyle(ParcelTonalButtonStyle(tint: ParcelAppearance.brand))
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .parcelCard()
                 }
-                Section("短信登录") {
-                    Text("中通发短信前要过滑块验证码，请在官网页面完成登录，完成后点右上角「完成」自动取登录态。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button("打开中通官网登录") { showWeb = true }
-                }
-                if let error {
-                    Section { Text(error).foregroundStyle(.red) }
-                }
+                .padding(ParcelAppearance.screenPadding)
             }
+            .background(ParcelAppearance.canvas.ignoresSafeArea())
             .navigationTitle("登录中通")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -682,6 +1024,7 @@ struct ZTOLoginView: View {
                             }
                             ToolbarItem(placement: .confirmationAction) {
                                 Button("完成") { Task { await harvestCookie() } }
+                                    .fontWeight(.semibold)
                             }
                         }
                 }
@@ -763,68 +1106,114 @@ struct YTOLoginView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("手机号") {
-                    TextField("手机号", text: PhoneInput.phoneBinding($phone))
-                        .keyboardType(.phonePad)
-                        .textContentType(.telephoneNumber)
-                }
-                Section("图形验证码") {
-                    HStack {
-                        TextField("4 位图形码", text: Binding(get: { captchaCode }, set: { captchaCode = String($0.filter { !$0.isWhitespace }.prefix(4)) }))
-                            .keyboardType(.asciiCapable)
-                            .autocorrectionDisabled()
-                        Spacer()
-                        if let captchaImage {
-                            Image(uiImage: captchaImage)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(height: 36)
-                                .onTapGesture { Task { await loadCaptcha() } }
-                        } else {
-                            ProgressView()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("圆通短信登录")
+                            .font(.headline)
+
+                        AuthFieldContainer(icon: "iphone") {
+                            TextField("11 位手机号", text: PhoneInput.phoneBinding($phone))
+                                .keyboardType(.phonePad)
+                                .textContentType(.telephoneNumber)
+                                .disabled(busy)
                         }
-                    }
-                    Button("换一张图形码") { Task { await loadCaptcha() } }
-                        .disabled(busy)
-                }
-                Section("短信验证码") {
-                    Button(countdown > 0 ? "\(countdown) 秒后可重发"
-                           : (smsSent ? "重新发送短信" : "发送短信验证码")) {
-                        Task { await sendSMS() }
-                    }
-                    .disabled(busy || countdown > 0
-                              || phone.count != 11
-                              || captchaCode.count != 4)
-                    if phone.count != 11 {
-                        Text("手机号还差 \(11 - phone.count) 位")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else if captchaCode.count != 4 {
-                        Text("图形码还差 \(4 - captchaCode.count) 位")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    if smsSent {
-                        Text("短信已发送，请查收后输入验证码登录。")
-                            .font(.caption).foregroundStyle(.green)
-                    }
-                    TextField("短信验证码", text: PhoneInput.digitsBinding($smsCode, limit: 8))
-                        .keyboardType(.numberPad)
-                        .textContentType(.oneTimeCode)
-                    Button {
-                        Task { await login() }
-                    } label: {
-                        if busy {
-                            HStack { ProgressView(); Text("处理中…") }
-                        } else {
-                            Text("登录")
+
+                        HStack(spacing: 10) {
+                            AuthFieldContainer(icon: "checkmark.shield") {
+                                TextField("4 位图形码", text: Binding(
+                                    get: { captchaCode },
+                                    set: { captchaCode = String($0.filter { !$0.isWhitespace }.prefix(4)) }
+                                ))
+                                .keyboardType(.asciiCapable)
+                                .autocorrectionDisabled()
+                                .disabled(busy)
+                            }
+
+                            Button {
+                                Task { await loadCaptcha() }
+                            } label: {
+                                Group {
+                                    if let captchaImage {
+                                        Image(uiImage: captchaImage)
+                                            .resizable()
+                                            .scaledToFit()
+                                            .frame(height: 38)
+                                    } else {
+                                        ProgressView()
+                                    }
+                                }
+                                .frame(width: 104, height: 48)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(ParcelAppearance.cardBorder, lineWidth: 0.75)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(busy)
+                            .accessibilityLabel("换一张图形验证码")
                         }
+
+                        HStack(spacing: 10) {
+                            AuthFieldContainer(icon: "number") {
+                                TextField("短信验证码", text: PhoneInput.digitsBinding($smsCode, limit: 8))
+                                    .keyboardType(.numberPad)
+                                    .textContentType(.oneTimeCode)
+                                    .disabled(busy)
+                            }
+
+                            Button(countdown > 0 ? "\(countdown)s"
+                                   : (smsSent ? "重新发送" : "获取验证码")) {
+                                Task { await sendSMS() }
+                            }
+                            .buttonStyle(ParcelTonalButtonStyle(tint: ParcelAppearance.brand))
+                            .disabled(busy || countdown > 0 || phone.count != 11 || captchaCode.count != 4)
+                            .fixedSize()
+                        }
+
+                        if phone.count != 11 {
+                            Text("手机号还差 \(11 - phone.count) 位")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else if captchaCode.count != 4 {
+                            Text("图形码还差 \(4 - captchaCode.count) 位，点右侧图片可换一张")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        if smsSent {
+                            HStack(spacing: 6) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .accessibilityHidden(true)
+                                Text("短信已发送，请查收后输入验证码登录。")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .foregroundStyle(ParcelAppearance.statusReady)
+                        }
+
+                        if let error {
+                            AuthErrorBanner(message: error)
+                        }
+
+                        Button {
+                            Task { await login() }
+                        } label: {
+                            HStack(spacing: 8) {
+                                if busy { ProgressView().tint(.white) }
+                                Text(busy ? "处理中…" : "登录圆通")
+                            }
+                        }
+                        .buttonStyle(ParcelPrimaryButtonStyle())
+                        .disabled(busy || phone.count != 11 || smsCode.isEmpty)
                     }
-                    .disabled(busy || phone.count != 11 || smsCode.isEmpty)
+                    .padding(16)
+                    .parcelCard()
                 }
-                if let error {
-                    Section { Text(error).foregroundStyle(.red) }
-                }
+                .padding(ParcelAppearance.screenPadding)
             }
+            .background(ParcelAppearance.canvas.ignoresSafeArea())
             .navigationTitle("登录圆通")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

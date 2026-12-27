@@ -47,23 +47,41 @@ private actor ParcelImageLoader {
 
 struct ParcelThumbnail: View {
     let parcel: ParcelItem
-    var size: CGFloat = 54
+    var size: CGFloat = 56
     @State private var image: UIImage?
-    private var source: URL? { URL(string: parcel.imageURL.isEmpty ? parcel.logoURL : parcel.imageURL) }
+
+    private var hasProductPhoto: Bool { !parcel.imageURL.isEmpty }
+    private var source: URL? { URL(string: hasProductPhoto ? parcel.imageURL : parcel.logoURL) }
+    private var cornerRadius: CGFloat { size >= 50 ? 13 : 10 }
 
     var body: some View {
-        Group {
+        let accent = ParcelAppearance.statusColor(parcel)
+        ZStack {
             if let image {
-                Image(uiImage: image).resizable().scaledToFit()
+                if hasProductPhoto {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Color.white
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .padding(size >= 50 ? 7 : 5)
+                }
             } else {
-                Image(systemName: "shippingbox")
-                    .font(.title3.weight(.medium))
-                    .foregroundStyle(.secondary)
+                accent.opacity(parcel.isSigned ? 0.08 : 0.11)
+                Image(systemName: ParcelAppearance.statusIcon(parcel))
+                    .font(size >= 50 ? .title3.weight(.semibold) : .subheadline.weight(.semibold))
+                    .foregroundStyle(accent)
             }
         }
         .frame(width: size, height: size)
-        .background(ParcelAppearance.muted, in: RoundedRectangle(cornerRadius: 12))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(ParcelAppearance.cardBorder, lineWidth: 0.75)
+        )
         .accessibilityHidden(true)
         .task(id: source) {
             image = nil

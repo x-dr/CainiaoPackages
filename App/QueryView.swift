@@ -11,6 +11,7 @@ struct QueryView: View {
         let mailNo: String
     }
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var mailNo = ""
     @State private var company = ""
     @State private var status = ""
@@ -22,6 +23,8 @@ struct QueryView: View {
     @State private var initialized = false
     @State private var saved = false
     @State private var confirmClear = false
+    @State private var toastMessage: String?
+    @State private var toastTask: Task<Void, Never>?
     @FocusState private var inputFocused: Bool
     @AppStorage("queryHistory") private var historyRaw = ""
 
@@ -30,166 +33,49 @@ struct QueryView: View {
     }
 
     var body: some View {
-        List {
-            Section {
-                VStack(alignment: .leading, spacing: 12) {
-                    Label("查询快递", systemImage: "shippingbox")
-                        .font(.headline)
-                    Text("输入运单号，查看物流动态。")
-                        .font(.caption).foregroundStyle(.secondary)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                searchCard
+
+                if !queried.isEmpty {
+                    resultSummaryCard
+                    traceTimelineCard
+                }
+
+                if !history.isEmpty {
+                    historyCard
+                } else if queried.isEmpty {
                     HStack(spacing: 10) {
-                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                        TextField("输入运单号", text: $mailNo)
-                            .font(.body.monospacedDigit())
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.characters)
-                            .submitLabel(.search)
-                            .focused($inputFocused)
-                            .disabled(loading)
-                            .onSubmit { beginQuery() }
-                        if !mailNo.isEmpty {
-                            Button {
-                                mailNo = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel("清除运单号")
-                            .disabled(loading)
-                        }
-                        Button {
-                            if let text = UIPasteboard.general.string {
-                                mailNo = TrackingNumber.normalize(text)
-                            }
-                        } label: {
-                            Image(systemName: "doc.on.clipboard")
-                        }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("粘贴运单号")
-                        .disabled(loading)
+                        Image(systemName: "info.circle")
+                            .font(.subheadline)
+                            .foregroundStyle(ParcelAppearance.brand)
+                            .accessibilityHidden(true)
+                        Text("查询成功的运单会自动保存到首页「手动」分类，随时下拉更新。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(12)
-                    .background(ParcelAppearance.muted, in: RoundedRectangle(cornerRadius: 12))
-                    if !mailNo.isEmpty && !TrackingNumber.isValid(mailNo) {
-                        Text("请输入 4–64 位字母、数字或连字符。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Button {
-                        beginQuery()
-                    } label: {
-                        HStack(spacing: 8) {
-                            if loading { ProgressView().tint(.white) }
-                            else { Image(systemName: "magnifyingglass") }
-                            Text(loading ? "查询中…" : "查询物流")
-                        }
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(loading || !TrackingNumber.isValid(mailNo))
-                }
-                .padding(.vertical, 6)
-            }
-
-            if !queried.isEmpty {
-                Section {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text(company.isEmpty ? "物流查询结果" : company).font(.headline)
-                            Spacer()
-                            if !status.isEmpty { ParcelBadge(title: status, color: .accentColor) }
-                        }
-                        HStack {
-                            Text(queried).font(.subheadline.monospaced()).textSelection(.enabled)
-                            Spacer(minLength: 4)
-                            Button {
-                                UIPasteboard.general.string = queried
-                                UISelectionFeedbackGenerator().selectionChanged()
-                            } label: { Image(systemName: "doc.on.doc") }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel("复制运单号")
-                        }
-                        if saved {
-                            Label("已添加到手动查询", systemImage: "checkmark.circle")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-
-                Section("物流轨迹") {
-                    if loading {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text("正在获取物流轨迹…").font(.subheadline).foregroundStyle(.secondary)
-                        }
-                    } else if let error {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Label("查询失败", systemImage: "exclamationmark.circle")
-                                .font(.subheadline.weight(.semibold)).foregroundStyle(.orange)
-                            Text(error).font(.caption).foregroundStyle(.secondary)
-                            Button("重新查询") { mailNo = queried; beginQuery() }
-                                .font(.subheadline.weight(.medium)).buttonStyle(.borderless)
-                        }
-                        .padding(.vertical, 5)
-                    } else if nodes.isEmpty {
-                        Label("暂无轨迹，可能尚未揽收或单号有误", systemImage: "shippingbox")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                    } else {
-                        ForEach(Array(nodes.enumerated()), id: \.offset) { index, node in
-                            ParcelTraceRow(node: node, isFirst: index == 0, isLast: index == nodes.count - 1)
-                                .listRowSeparator(.hidden)
-                        }
-                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .parcelCard(radius: 14)
                 }
             }
-
-            if !history.isEmpty {
-                Section {
-                    ForEach(history, id: \.self) { item in
-                        Button {
-                            mailNo = item
-                            beginQuery()
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "clock.arrow.circlepath").foregroundStyle(.secondary)
-                                Text(item).font(.subheadline.monospacedDigit()).foregroundStyle(.primary)
-                                Spacer()
-                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
-                            }
-                            .padding(.vertical, 4)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(loading)
-                        .contextMenu { ParcelCopyButton(title: "复制运单号", value: item) }
-                        .swipeActions {
-                            Button("删除", role: .destructive) {
-                                historyRaw = history.filter { $0 != item }.joined(separator: ",")
-                            }
-                        }
-                    }
-                } header: {
-                    HStack {
-                        Text("最近查询")
-                        Spacer()
-                        Button("清空") { confirmClear = true }
-                            .font(.caption.weight(.medium))
-                            .disabled(loading)
-                    }
-                }
-            } else if queried.isEmpty {
-                Section {
-                    Label("查询成功的包裹会自动保存到首页「手动」分类。", systemImage: "clock")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
+            .padding(.horizontal, ParcelAppearance.screenPadding)
+            .padding(.top, 12)
+            .padding(.bottom, 32)
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(ParcelAppearance.canvas)
+        .background(ParcelAppearance.canvas.ignoresSafeArea())
         .navigationTitle("快递查询")
         .navigationBarTitleDisplayMode(.inline)
+        .overlay(alignment: .bottom) {
+            if let toastMessage {
+                CopyToastBanner(message: toastMessage)
+                    .padding(.bottom, 22)
+                    .padding(.horizontal, 20)
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                    .allowsHitTesting(false)
+            }
+        }
         .confirmationDialog("清空最近查询记录？", isPresented: $confirmClear, titleVisibility: .visible) {
             Button("清空记录", role: .destructive) { historyRaw = "" }
             Button("取消", role: .cancel) {}
@@ -211,6 +97,306 @@ struct QueryView: View {
         .onDisappear {
             request = nil
             loading = false
+            toastTask?.cancel()
+            toastTask = nil
+        }
+    }
+
+    // MARK: - Search Input Card
+
+    private var searchCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("输入快递单号")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                Text("自动匹配京东、顺丰、菜鸟、圆通、中通多渠道物流轨迹")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.subheadline)
+                    .foregroundStyle(inputFocused ? ParcelAppearance.brand : Color.secondary)
+                    .accessibilityHidden(true)
+
+                TextField("粘贴或输入运单号", text: $mailNo)
+                    .font(.body.monospacedDigit())
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.characters)
+                    .submitLabel(.search)
+                    .focused($inputFocused)
+                    .disabled(loading)
+                    .onSubmit { beginQuery() }
+
+                if !mailNo.isEmpty {
+                    Button {
+                        mailNo = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清除运单号")
+                    .disabled(loading)
+                }
+
+                Button {
+                    if let text = UIPasteboard.general.string {
+                        mailNo = TrackingNumber.normalize(text)
+                        UISelectionFeedbackGenerator().selectionChanged()
+                    }
+                } label: {
+                    Text("粘贴")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ParcelAppearance.brand)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(ParcelAppearance.brandSoft, in: Capsule())
+                        .frame(minHeight: 36)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("从剪贴板粘贴运单号")
+                .disabled(loading)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .frame(minHeight: 50)
+            .background(ParcelAppearance.subtleInset, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(inputFocused ? ParcelAppearance.brand : ParcelAppearance.cardBorder, lineWidth: inputFocused ? 1.3 : 0.75)
+            )
+
+            if !mailNo.isEmpty && !TrackingNumber.isValid(mailNo) {
+                HStack(spacing: 5) {
+                    Image(systemName: "info.circle")
+                        .font(.caption2)
+                        .accessibilityHidden(true)
+                    Text("请输入 4–64 位字母、数字或连字符。")
+                        .font(.caption)
+                }
+                .foregroundStyle(ParcelAppearance.statusAmber)
+            }
+
+            Button {
+                beginQuery()
+            } label: {
+                HStack(spacing: 8) {
+                    if loading {
+                        ProgressView().tint(.white)
+                    } else {
+                        Image(systemName: "magnifyingglass")
+                    }
+                    Text(loading ? "正在查询…" : "查询物流")
+                }
+            }
+            .buttonStyle(ParcelPrimaryButtonStyle())
+            .disabled(loading || !TrackingNumber.isValid(mailNo))
+        }
+        .padding(16)
+        .parcelCard()
+    }
+
+    // MARK: - Result Cards
+
+    private var resultSummaryCard: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 8) {
+                Text(company.isEmpty ? "物流查询结果" : company)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 4)
+                if !status.isEmpty {
+                    ParcelBadge(title: status, color: ParcelAppearance.brand)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text(queried)
+                    .font(.subheadline.weight(.semibold).monospaced())
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                Spacer(minLength: 4)
+                InlineCopyButton(
+                    value: queried,
+                    label: "复制",
+                    copiedLabel: "已复制",
+                    accessibilityTitle: "复制运单号",
+                    tint: ParcelAppearance.brand,
+                    onCopied: { showToast("已复制运单号") }
+                )
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(ParcelAppearance.subtleInset, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+            if saved {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(ParcelAppearance.statusReady)
+                        .accessibilityHidden(true)
+                    Text("已自动保存到首页「手动」分类")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(ParcelAppearance.statusReady)
+                }
+            }
+        }
+        .padding(16)
+        .parcelCard()
+    }
+
+    private var traceTimelineCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ParcelSectionHeader(
+                title: "物流轨迹",
+                count: nodes.isEmpty ? nil : nodes.count,
+                symbol: "location.fill",
+                accent: ParcelAppearance.brand
+            )
+
+            VStack(alignment: .leading, spacing: 0) {
+                if loading {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在获取物流轨迹…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 10)
+                } else if let error {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 7) {
+                            Image(systemName: "exclamationmark.circle.fill")
+                                .foregroundStyle(ParcelAppearance.statusAmber)
+                                .accessibilityHidden(true)
+                            Text("查询失败")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                        }
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("重新查询") {
+                            mailNo = queried
+                            beginQuery()
+                        }
+                        .buttonStyle(ParcelTonalButtonStyle(tint: ParcelAppearance.brand))
+                    }
+                    .padding(.vertical, 4)
+                } else if nodes.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "shippingbox")
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                        Text("暂无轨迹，可能尚未揽收或单号有误")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 8)
+                } else {
+                    ForEach(Array(nodes.enumerated()), id: \.offset) { index, node in
+                        ParcelTraceRow(
+                            node: node,
+                            isFirst: index == 0,
+                            isLast: index == nodes.count - 1
+                        )
+                    }
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .parcelCard()
+        }
+    }
+
+    // MARK: - Recent History Card
+
+    private var historyCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                ParcelSectionHeader(title: "最近查询", count: history.count, symbol: "clock.arrow.circlepath", accent: .secondary)
+                Button("清空") { confirmClear = true }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(minHeight: 32)
+                    .disabled(loading)
+            }
+
+            VStack(spacing: 0) {
+                ForEach(Array(history.enumerated()), id: \.element) { index, item in
+                    HStack(spacing: 10) {
+                        Button {
+                            mailNo = item
+                            beginQuery()
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .font(.caption)
+                                    .foregroundStyle(.tertiary)
+                                    .accessibilityHidden(true)
+                                Text(item)
+                                    .font(.subheadline.monospacedDigit())
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                                    .accessibilityHidden(true)
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(ParcelPressButtonStyle())
+                        .disabled(loading)
+
+                        Button {
+                            historyRaw = history.filter { $0 != item }.joined(separator: ",")
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                                .frame(width: 34, height: 34)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("删除查询记录 \(item)")
+                    }
+                    .contextMenu { ParcelCopyButton(title: "复制运单号", value: item) }
+
+                    if index < history.count - 1 {
+                        Divider().overlay(ParcelAppearance.divider)
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 4)
+            .parcelCard()
+        }
+    }
+
+    // MARK: - Query Logic (Preserved Verbatim)
+
+    private func showToast(_ message: String) {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+            toastMessage = message
+        }
+        toastTask?.cancel()
+        toastTask = Task {
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                    toastMessage = nil
+                }
+            }
         }
     }
 

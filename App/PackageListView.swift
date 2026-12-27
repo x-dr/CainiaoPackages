@@ -4,12 +4,17 @@ import UIKit
 struct PackageListView: View {
     @StateObject private var store = PackageStore()
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var categoryNamespace
+
+    @State private var navPath = NavigationPath()
     @State private var showLogin = false
     @State private var loginChannel: PackageStore.Channel?
     @State private var search = ""
     @State private var parcelFilter = ParcelFilter()
     @State private var showFilters = false
-    @State private var tab: Tab = .all
+    @State private var category: CategoryTab = .all
+    @State private var selectedChannel: ChannelTab = .all
     @State private var manualParcels: [ManualParcel] = ManualStore.load()
     @State private var hiddenSet: Set<String> = []
     @State private var refreshingManual = false
@@ -19,25 +24,48 @@ struct PackageListView: View {
     @State private var copiedCount = 0
     @State private var copiedKind = "运单号"
     @AppStorage("groupPickupByStation") private var groupPickupByStation = false
+    @AppStorage("compactParcelRows") private var compactParcelRows = false
     @State private var notes = ParcelNotes.load()
     @State private var noteTarget: String?
     @State private var noteDraft = ""
     @State private var showNoteEditor = false
     @State private var showArchiveConfirmation = false
+    @State private var toastMessage: String?
+    @State private var toastTask: Task<Void, Never>?
 
-    enum Tab: String, CaseIterable, Identifiable {
+    private enum Route: Hashable {
+        case query(String)
+    }
+
+    enum CategoryTab: String, CaseIterable, Identifiable {
         case all = "全部"
-        case taobao = "淘宝", jd = "京东", pdd = "拼多多", sf = "顺丰", fc = "丰巢"
-        case zto = "中通", yto = "圆通", mi = "小米", hw = "华为"
-        case arrived = "待取", transit = "运输", signed = "签收", friend = "亲友", sent = "寄件", manual = "手动"
+        case arrived = "待取"
+        case transit = "运输"
+        case signed = "签收"
+        case friend = "亲友"
+        case sent = "寄件"
+        case manual = "手动"
+
+        var id: String { rawValue }
+    }
+
+    enum ChannelTab: String, CaseIterable, Identifiable {
+        case all = "全部渠道"
+        case taobao = "淘宝"
+        case jd = "京东"
+        case pdd = "拼多多"
+        case sf = "顺丰"
+        case fc = "丰巢"
+        case zto = "中通"
+        case yto = "圆通"
+        case mi = "小米"
+        case hw = "华为"
 
         var id: String { rawValue }
 
-        static let platformTabs: [Tab] = [.all, .taobao, .jd, .pdd, .sf, .fc, .zto, .yto, .mi, .hw]
-        static let categoryTabs: [Tab] = [.arrived, .transit, .signed, .friend, .sent, .manual]
-
         var accountSource: ParcelAccountSource? {
             switch self {
+            case .all: return nil
             case .taobao: return .cainiao
             case .jd: return .jd
             case .pdd: return .pdd
@@ -47,12 +75,12 @@ struct PackageListView: View {
             case .yto: return .yto
             case .mi: return .mi
             case .hw: return .hw
-            default: return nil
             }
         }
 
         var channel: PackageStore.Channel? {
             switch self {
+            case .all: return nil
             case .taobao: return .cainiao
             case .jd: return .jd
             case .pdd: return .pdd
@@ -62,7 +90,6 @@ struct PackageListView: View {
             case .yto: return .yto
             case .mi: return .mi
             case .hw: return .hw
-            default: return nil
             }
         }
     }
@@ -71,16 +98,18 @@ struct PackageListView: View {
     private struct ListSnapshot {
         let searchResults: [ParcelItem]
         let filtered: [ParcelItem]
+        let scoped: [ParcelItem]
         let arrived: [ParcelItem]
         let inTransit: [ParcelItem]
         let signed: [ParcelItem]
         let friend: [ParcelItem]
         let sentParcels: [ParcelItem]
-        let byAccount: [ParcelAccountSource: [ParcelItem]]
+        let byAccountTotal: [ParcelAccountSource: Int]
+        let byAccountInCategory: [ParcelAccountSource: Int]
         let manualCount: Int
 
-        func count(_ t: Tab) -> Int {
-            switch t {
+        func categoryCount(_ tab: CategoryTab) -> Int {
+            switch tab {
             case .all: return arrived.count + inTransit.count + signed.count + sentParcels.count
             case .arrived: return arrived.count
             case .transit: return inTransit.count
@@ -88,38 +117,54 @@ struct PackageListView: View {
             case .friend: return friend.count
             case .sent: return sentParcels.count
             case .manual: return manualCount
-            default:
-                if let account = t.accountSource {
-                    return byAccount[account]?.count ?? 0
-                }
-                return 0
             }
         }
 
-        func visibleTrackingNumbers(for tab: Tab, manualParcels: [ManualParcel]) -> [String] {
-            let items: [ParcelItem]
+        func channelCount(_ tab: ChannelTab, for category: CategoryTab) -> Int {
             switch tab {
+            case .all:
+                return categoryItems(from: filtered, category: category).count
+            default:
+                guard let source = tab.accountSource else { return 0 }
+                if category == .all {
+                    return byAccountTotal[source] ?? 0
+                }
+                return byAccountInCategory[source] ?? 0
+            }
+        }
+
+        func channelTotalCount(_ tab: ChannelTab) -> Int {
+            guard let source = tab.accountSource else { return filtered.count }
+            return byAccountTotal[source] ?? 0
+        }
+
+        func visibleTrackingNumbers(for category: CategoryTab, manualParcels: [ManualParcel]) -> [String] {
+            if category == .manual {
+                return manualParcels.map(\.mailNo).filter(TrackingNumberSelection.isSelectable)
+            }
+            let items: [ParcelItem]
+            switch category {
             case .all: items = arrived + inTransit + signed + sentParcels
             case .arrived: items = arrived
             case .transit: items = inTransit
             case .signed: items = signed
             case .friend: items = friend
             case .sent: items = sentParcels
-            case .manual:
-                return manualParcels.map(\.mailNo).filter(TrackingNumberSelection.isSelectable)
-            default:
-                if let account = tab.accountSource {
-                    let parcels = byAccount[account] ?? []
-                    let received = parcels.filter { $0.isSentParcel != true }
-                    items = received.filter { $0.isArrived && !$0.isSigned }.sorted { $0.time > $1.time }
-                        + received.filter { !$0.isArrived && !$0.isSigned }.sorted { $0.time > $1.time }
-                        + received.filter { $0.isSigned }.sorted { $0.signedSortKey > $1.signedSortKey }
-                        + parcels.filter { $0.isSentParcel == true }.sorted { max($0.time, $0.consignDate) > max($1.time, $1.consignDate) }
-                } else {
-                    items = []
-                }
+            case .manual: items = []
             }
             return items.map(\.mailNo).filter(TrackingNumberSelection.isSelectable)
+        }
+
+        private func categoryItems(from source: [ParcelItem], category: CategoryTab) -> [ParcelItem] {
+            switch category {
+            case .all: return source
+            case .arrived: return source.filter { $0.isSentParcel != true && $0.isArrived && !$0.isSigned }
+            case .transit: return source.filter { $0.isSentParcel != true && !$0.isArrived && !$0.isSigned }
+            case .signed: return source.filter { $0.isSentParcel != true && $0.isSigned }
+            case .friend: return source.filter { $0.isSentParcel != true && $0.isFriend }
+            case .sent: return source.filter { $0.isSentParcel == true }
+            case .manual: return []
+            }
         }
     }
 
@@ -145,7 +190,14 @@ struct PackageListView: View {
             }
         }
         let filtered = parcelFilter.isEmpty ? searchResults : searchResults.filter { parcelFilter.matches($0) }
-        let received = filtered.filter { $0.isSentParcel != true }
+        let scoped: [ParcelItem]
+        if let account = selectedChannel.accountSource {
+            scoped = filtered.filter { account.matches($0) }
+        } else {
+            scoped = filtered
+        }
+
+        let received = scoped.filter { $0.isSentParcel != true }
         let arrived = received.filter { $0.isArrived && !$0.isSigned }.sorted { $0.time > $1.time }
         let inTransit = received.filter { !$0.isArrived && !$0.isSigned }.sorted { $0.time > $1.time }
         let signed = received.filter { $0.isSigned }.sorted { $0.signedSortKey > $1.signedSortKey }
@@ -155,212 +207,126 @@ struct PackageListView: View {
             let rt = rhs.isSigned ? rhs.signedSortKey : rhs.time
             return lt > rt
         }
-        let sentParcels = filtered.filter { $0.isSentParcel == true }
+        let sentParcels = scoped.filter { $0.isSentParcel == true }
             .sorted { max($0.time, $0.consignDate) > max($1.time, $1.consignDate) }
-        var byAccount: [ParcelAccountSource: [ParcelItem]] = [:]
+
+        var byAccountTotal: [ParcelAccountSource: Int] = [:]
+        var byAccountInCategory: [ParcelAccountSource: Int] = [:]
         for parcel in filtered {
+            let matchesCurrentCategory: Bool
+            switch category {
+            case .all: matchesCurrentCategory = true
+            case .arrived: matchesCurrentCategory = parcel.isSentParcel != true && parcel.isArrived && !parcel.isSigned
+            case .transit: matchesCurrentCategory = parcel.isSentParcel != true && !parcel.isArrived && !parcel.isSigned
+            case .signed: matchesCurrentCategory = parcel.isSentParcel != true && parcel.isSigned
+            case .friend: matchesCurrentCategory = parcel.isSentParcel != true && parcel.isFriend
+            case .sent: matchesCurrentCategory = parcel.isSentParcel == true
+            case .manual: matchesCurrentCategory = false
+            }
             for source in ParcelAccountSource.sources(for: parcel) {
-                byAccount[source, default: []].append(parcel)
+                byAccountTotal[source, default: 0] += 1
+                if matchesCurrentCategory {
+                    byAccountInCategory[source, default: 0] += 1
+                }
             }
         }
+
         return ListSnapshot(
             searchResults: searchResults,
             filtered: filtered,
+            scoped: scoped,
             arrived: arrived,
             inTransit: inTransit,
             signed: signed,
             friend: friend,
             sentParcels: sentParcels,
-            byAccount: byAccount,
+            byAccountTotal: byAccountTotal,
+            byAccountInCategory: byAccountInCategory,
             manualCount: manualParcels.count
         )
     }
 
     var body: some View {
         let view = makeSnapshot()
-        let visibleNumbers = view.visibleTrackingNumbers(for: tab, manualParcels: manualParcels)
+        let visibleNumbers = view.visibleTrackingNumbers(for: category, manualParcels: manualParcels)
         let allVisibleSelected = !visibleNumbers.isEmpty && visibleNumbers.allSatisfy { selection.contains($0) }
 
-        NavigationStack {
-            List {
-                if let message = store.errorMessage, tab != .manual {
-                    Section {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Label("同步提示", systemImage: "exclamationmark.triangle")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.orange)
-                            Text(message).font(.caption).foregroundStyle(.secondary)
-                            HStack {
-                                Button("重试") { Task { await store.refresh() } }
-                                    .disabled(store.isLoading)
-                                Spacer()
-                                if store.needsLogin { Button("账号管理") { showLogin = true } }
-                                Button("关闭") { store.errorMessage = nil }
-                            }
-                            .font(.caption.weight(.semibold))
-                            .buttonStyle(.borderless)
+        NavigationStack(path: $navPath) {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    // 1. Sync Error Banner
+                    if let message = store.errorMessage, category != .manual {
+                        syncErrorBanner(message)
+                    }
+
+                    // 2. Active Filter Pill Bar
+                    if category != .manual && !parcelFilter.isEmpty {
+                        activeFilterBar(matchCount: view.scoped.count)
+                    }
+
+                    // 3. Glance Overview & Live Sync Bar (when browsing connected accounts)
+                    if category != .manual && store.hasAccount {
+                        if category == .all && search.isEmpty && parcelFilter.isEmpty {
+                            overviewGlanceBar(view)
                         }
-                        .padding(.vertical, 4)
+                        syncStatusBar
                     }
-                }
-                if store.accountStatusLoaded && !store.hasAccount && tab != .manual {
-                    Section {
-                        Button { showLogin = true } label: { Label("连接快递账号", systemImage: "person.crop.circle.badge.plus") }
-                    }
-                }
-                if tab != .manual && !parcelFilter.isEmpty {
-                    Section {
-                        HStack {
-                            let matchCount = tab.accountSource.map { view.byAccount[$0]?.count ?? 0 } ?? view.filtered.count
-                            Label("已筛选 \(parcelFilter.count) 项 · \(matchCount) 件", systemImage: "line.3.horizontal.decrease.circle.fill")
-                                .font(.subheadline)
-                            Spacer()
-                            Button("清除") { parcelFilter = ParcelFilter() }
-                                .buttonStyle(.borderless)
-                        }
-                    }
-                }
-                switch tab {
-                case .all:
-                    section("待取件", view.arrived)
-                    section("运输中", view.inTransit)
-                    section("已签收", view.signed)
-                    section("我寄出的", view.sentParcels)
-                case .arrived:
-                    section("待取件", view.arrived)
-                case .transit:
-                    section("运输中", view.inTransit)
-                case .signed:
-                    section("已签收", view.signed)
-                    if !hiddenSet.isEmpty {
-                        Section {
-                            Button("恢复已归档的 \(hiddenSet.count) 件") { clearArchived() }
-                        }
-                    }
-                case .friend:
-                    section("亲友件", view.friend)
-                case .sent:
-                    if view.sentParcels.isEmpty {
-                        Section("寄件") {
-                            Text("登录中通/圆通后，这里显示你寄出的包裹。点左上角「账号」登录。")
-                                .foregroundStyle(.secondary)
+
+                    // 4. Onboarding Card when no account connected yet
+                    if store.accountStatusLoaded && !store.hasAccount && category != .manual {
+                        ParcelEmptyCard(
+                            symbol: "shippingbox.fill",
+                            title: "连接你的快递账号",
+                            message: "统一追踪淘宝、京东、拼多多、顺丰、丰巢、中通、圆通等 9 大渠道，凭据仅保存于本机。",
+                            tint: ParcelAppearance.brand,
+                            actionTitle: "去连接账号",
+                            actionSymbol: "person.crop.circle.badge.plus"
+                        ) {
+                            showLogin = true
                         }
                     } else {
-                        section("我寄出的", view.sentParcels)
-                    }
-                    if !hiddenSet.isEmpty {
-                        Section {
-                            Button("恢复已归档的 \(hiddenSet.count) 件") { clearArchived() }
-                        }
-                    }
-                case .manual:
-                    manualSection
-                default:
-                    if let account = tab.accountSource {
-                        accountSection(account, items: view.byAccount[account] ?? [])
+                        // 5. Main Content Feed
+                        feedContent(view)
                     }
                 }
+                .padding(.horizontal, ParcelAppearance.screenPadding)
+                .padding(.top, 12)
+                .padding(.bottom, selecting ? 24 : 32)
             }
+            .background(ParcelAppearance.canvas.ignoresSafeArea())
+            .navigationTitle("我的快递")
+            .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(for: ParcelItem.self) { pkg in
                 PackageDetailView(parcel: pkg)
             }
-            .navigationTitle("我的快递")
-            .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
-            .background(ParcelAppearance.canvas)
-            .safeAreaInset(edge: .top, spacing: 0) {
-                VStack(spacing: 7) {
-                    ScrollViewReader { proxy in
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 4) {
-                                ForEach(Tab.platformTabs) { t in
-                                    Button {
-                                        tab = t
-                                    } label: {
-                                        VStack(spacing: 2) {
-                                            HStack(spacing: 3) {
-                                                Text(t.rawValue).font(.subheadline.weight(.semibold))
-                                                if isExpired(t) {
-                                                    Image(systemName: "exclamationmark.circle.fill")
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.orange)
-                                                        .accessibilityLabel("登录过期")
-                                                }
-                                            }
-                                            Text("\(view.count(t))").font(.caption2.monospacedDigit())
-                                        }
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 6)
-                                        .fixedSize()
-                                        .background(tab == t ? ParcelAppearance.card : Color.clear, in: RoundedRectangle(cornerRadius: 9))
-                                        .foregroundStyle(tab == t ? Color.accentColor : Color.secondary)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityAddTraits(tab == t ? .isSelected : [])
-                                    .accessibilityHint(isExpired(t) ? "历史包裹可查看，长按可重新登录" : "")
-                                    .contextMenu {
-                                        if let channel = t.channel {
-                                            Button {
-                                                loginChannel = channel
-                                            } label: {
-                                                Label((store.accountStates[channel]?.hasCredentials == true ? "重新登录" : "登录") + channel.title,
-                                                      systemImage: "arrow.right.circle")
-                                            }
-                                        }
-                                    }
-                                    .id(t)
-                                }
-                            }
-                            .padding(4)
-                            .background(ParcelAppearance.muted, in: RoundedRectangle(cornerRadius: 12))
-                            .padding(.horizontal, 16)
-                        }
-                        .onChange(of: tab) { value in
-                            if Tab.platformTabs.contains(value) {
-                                withAnimation { proxy.scrollTo(value, anchor: .center) }
-                            }
-                        }
-                    }
-
-                    ScrollViewReader { proxy in
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 7) {
-                                ForEach(Tab.categoryTabs) { t in
-                                    Button {
-                                        tab = t
-                                    } label: {
-                                        HStack(spacing: 4) {
-                                            Text(t.rawValue)
-                                            Text("\(view.count(t))").monospacedDigit()
-                                        }
-                                        .font(.caption.weight(tab == t ? .semibold : .regular))
-                                        .foregroundStyle(tab == t ? Color.white : Color.primary)
-                                        .padding(.horizontal, 11)
-                                        .padding(.vertical, 9)
-                                        .fixedSize()
-                                        .background(tab == t ? Color.accentColor : ParcelAppearance.muted, in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityAddTraits(tab == t ? .isSelected : [])
-                                    .id(t)
-                                }
-                            }
-                            .padding(.horizontal, 16)
-                        }
-                        .onChange(of: tab) { value in
-                            if Tab.categoryTabs.contains(value) {
-                                withAnimation { proxy.scrollTo(value, anchor: .center) }
-                            }
-                        }
-                    }
+            .navigationDestination(for: Route.self) { route in
+                switch route {
+                case .query(let initial):
+                    QueryView(initialMailNo: initial, onSaved: { reloadManual() })
                 }
-                .padding(.vertical, 8)
-                .background(.bar)
             }
-            .searchable(text: $search, prompt: "运单号 / 商品 / 店铺 / 收件人")
-            .refreshable { await store.refresh() }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                stickyFilterHeader(view)
+            }
+            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "运单号 / 商品 / 店铺 / 收件人")
+            .refreshable {
+                if category == .manual {
+                    await refreshManual(manualParcels)
+                } else {
+                    await store.refresh()
+                }
+            }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if selecting { selectionBar }
+            }
+            .overlay(alignment: .bottom) {
+                if let toastMessage {
+                    CopyToastBanner(message: toastMessage)
+                        .padding(.bottom, selecting ? 88 : 22)
+                        .padding(.horizontal, 20)
+                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                        .allowsHitTesting(false)
+                }
             }
             .toolbar {
                 if selecting {
@@ -379,49 +345,50 @@ struct PackageListView: View {
                         Button {
                             showLogin = true
                         } label: {
-                            HStack(spacing: 4) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "person.crop.circle")
+                                    .font(.body)
                                 Text("账号")
+                                    .font(.subheadline.weight(.semibold))
                                 if !store.expiredChannels.isEmpty {
-                                    Image(systemName: "exclamationmark.circle.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(.orange)
+                                    Circle()
+                                        .fill(ParcelAppearance.statusAmber)
+                                        .frame(width: 7, height: 7)
                                 }
                             }
                         }
-                        .accessibilityLabel(store.expiredChannels.isEmpty ? "账号管理" : "账号管理，存在登录过期账号")
+                        .accessibilityLabel(store.expiredChannels.isEmpty ? "账号管理" : "账号管理，有 \(store.expiredChannels.count) 个平台登录过期")
                     }
+
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            navPath.append(Route.query(""))
+                        } label: {
+                            Image(systemName: "doc.text.magnifyingglass")
+                        }
+                        .accessibilityLabel("手动查单")
+                    }
+
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
                             showFilters = true
                         } label: {
                             Image(systemName: parcelFilter.isEmpty ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                                .foregroundStyle(parcelFilter.isEmpty ? Color.primary : ParcelAppearance.brand)
                         }
-                        .accessibilityLabel("筛选包裹")
-                        .disabled(tab == .manual)
+                        .accessibilityLabel(parcelFilter.isEmpty ? "筛选包裹" : "筛选包裹，已选 \(parcelFilter.count) 项")
+                        .disabled(category == .manual)
                     }
+
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
-                            selecting = true
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                                selecting = true
+                            }
                         } label: {
                             Image(systemName: "checkmark.circle")
                         }
                         .accessibilityLabel("多选运单号")
-                    }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        NavigationLink {
-                            QueryView(onSaved: { reloadManual() })
-                        } label: {
-                            Image(systemName: "magnifyingglass")
-                        }
-                    }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        if store.isLoading {
-                            ProgressView()
-                        } else {
-                            Button { Task { await store.refresh() } } label: {
-                                Image(systemName: "arrow.clockwise")
-                            }
-                        }
                     }
                 }
             }
@@ -439,24 +406,13 @@ struct PackageListView: View {
                 Button("归档已签收包裹", role: .destructive) { archiveSelection() }
                 Button("取消", role: .cancel) {}
             } message: { Text("未签收和手动查询记录不受影响，可在签收分类恢复。") }
-            .overlay {
-                if tab != .manual && tab.accountSource == nil && view.count(tab) == 0 && !store.isLoading && store.errorMessage == nil {
-                    VStack(spacing: 8) {
-                        Image(systemName: "shippingbox")
-                            .font(.largeTitle).foregroundStyle(.secondary)
-                        Text(!store.accountStatusLoaded ? "正在检查账号" : (store.needsLogin ? "尚未登录" : (search.isEmpty && parcelFilter.isEmpty ? "暂无包裹" : "没有匹配结果")))
-                            .font(.headline)
-                        Text(store.needsLogin ? "在账号管理中连接平台" : (parcelFilter.isEmpty ? "下拉刷新试试" : "调整筛选条件或清除筛选"))
-                            .font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    .padding()
-                    .allowsHitTesting(false)
-                }
-            }
             .sheet(isPresented: $showFilters) {
-                ParcelFilterView(parcels: view.searchResults.filter { tab.accountSource?.matches($0) ?? true }, draft: parcelFilter) { selection in
+                ParcelFilterView(
+                    parcels: view.searchResults.filter { selectedChannel.accountSource?.matches($0) ?? true },
+                    draft: parcelFilter
+                ) { selection in
                     parcelFilter = selection
-                    if tab.accountSource == nil { tab = .all }
+                    category = .all
                 }
             }
             .sheet(isPresented: $showLogin) {
@@ -466,7 +422,7 @@ struct PackageListView: View {
                 ChannelLoginSheet(channel: channel) { reauthenticated(channel) }
             }
         }
-        // This task belongs to the navigation container, not a pushed-away List.
+        // This task belongs to the navigation container, not a pushed-away ScrollView.
         .task { await store.refresh() }
         .onChange(of: scenePhase) { phase in
             if phase == .active { Task { await store.restoreSnapshot() } }
@@ -477,44 +433,968 @@ struct PackageListView: View {
             showNoteEditor = false
             hiddenSet = ParcelArchives.load(scope: scope)
         }
+        .onDisappear {
+            toastTask?.cancel()
+            toastTask = nil
+        }
     }
 
-    private var selectionBar: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("已选 \(selection.count) 个").font(.subheadline.weight(.semibold))
-                Button("清空") { selection.clear() }
-                    .font(.caption)
-                    .disabled(selection.count == 0)
-            }
-            Spacer(minLength: 4)
-            Menu {
-                Button {
-                    copyPickupCodes()
-                } label: { Label("复制取件码", systemImage: "qrcode") }
-                    .disabled(selectedCodes.isEmpty)
-                Button(role: .destructive) { showArchiveConfirmation = true } label: {
-                    Label("归档已签收", systemImage: "archivebox")
+    // MARK: - Sticky Top Navigation Header
+
+    private func stickyFilterHeader(_ view: ListSnapshot) -> some View {
+        VStack(spacing: 0) {
+            // Row 1: Primary Category Underline Tabs
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(CategoryTab.allCases) { tab in
+                            let active = category == tab
+                            let count = view.categoryCount(tab)
+                            Button {
+                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                                    category = tab
+                                }
+                                UISelectionFeedbackGenerator().selectionChanged()
+                            } label: {
+                                VStack(spacing: 6) {
+                                    HStack(spacing: 4) {
+                                        Text(tab.rawValue)
+                                            .font(.subheadline.weight(active ? .semibold : .medium))
+                                        if count > 0 || active {
+                                            Text("\(count)")
+                                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                                .foregroundStyle(active ? ParcelAppearance.brand : Color.secondary)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(
+                                                    active ? ParcelAppearance.brandSoft : ParcelAppearance.muted,
+                                                    in: Capsule()
+                                                )
+                                        }
+                                    }
+                                    .foregroundStyle(active ? Color.primary : Color.secondary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.top, 8)
+
+                                    ZStack {
+                                        Color.clear.frame(height: 2.5)
+                                        if active {
+                                            Capsule()
+                                                .fill(ParcelAppearance.brand)
+                                                .frame(height: 2.5)
+                                                .padding(.horizontal, 8)
+                                                .matchedGeometryEffect(id: "activeCategoryBar", in: categoryNamespace)
+                                        }
+                                    }
+                                }
+                                .fixedSize()
+                                .frame(minHeight: 40)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(active ? .isSelected : [])
+                            .accessibilityLabel("\(tab.rawValue)，\(count) 件")
+                            .id(tab)
+                        }
+                    }
+                    .padding(.horizontal, 12)
                 }
-                .disabled(archivableSelection.isEmpty)
-            } label: {
-                Image(systemName: "ellipsis.circle").font(.title2)
-                    .frame(minWidth: 44, minHeight: 44)
+                .onChange(of: category) { value in
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                        proxy.scrollTo(value, anchor: .center)
+                    }
+                }
             }
-            .accessibilityLabel("更多批量操作")
-            Button {
-                copySelection()
-            } label: {
-                Label("复制运单号", systemImage: "doc.on.doc")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(minHeight: 32)
+
+            // Row 2: Compact Composable Channel Filter Strip (hidden in Manual tab)
+            if category != .manual {
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 7) {
+                            ForEach(ChannelTab.allCases) { item in
+                                let active = selectedChannel == item
+                                let count = view.channelCount(item, for: category)
+                                let expired = isExpired(item)
+                                Button {
+                                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                                        if selectedChannel == item && item != .all {
+                                            selectedChannel = .all
+                                        } else {
+                                            selectedChannel = item
+                                        }
+                                    }
+                                    UISelectionFeedbackGenerator().selectionChanged()
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        if let ch = item.channel {
+                                            if expired {
+                                                Image(systemName: "exclamationmark.circle.fill")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(active ? Color.white : ParcelAppearance.statusAmber)
+                                                    .accessibilityHidden(true)
+                                            } else {
+                                                Circle()
+                                                    .fill(active ? Color.white.opacity(0.9) : ParcelAppearance.channelColor(ch))
+                                                    .frame(width: 6, height: 6)
+                                                    .accessibilityHidden(true)
+                                            }
+                                        }
+                                        Text(item.rawValue)
+                                            .font(.caption.weight(active ? .semibold : .medium))
+                                        if item != .all && count > 0 {
+                                            Text("\(count)")
+                                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                                .opacity(active ? 0.9 : 0.72)
+                                        }
+                                    }
+                                    .foregroundStyle(active ? Color.white : (count > 0 || item == .all || expired ? Color.primary : Color.secondary))
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        active ? ParcelAppearance.brandButton : ParcelAppearance.card,
+                                        in: Capsule()
+                                    )
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(active ? Color.clear : (expired ? ParcelAppearance.statusAmberBorder : ParcelAppearance.cardBorder), lineWidth: 0.75)
+                                    )
+                                    .fixedSize()
+                                    .frame(minHeight: 34)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(active ? .isSelected : [])
+                                .accessibilityLabel(expired ? "\(item.rawValue)，登录过期，\(count) 件" : "\(item.rawValue)，\(count) 件")
+                                .accessibilityHint(expired ? "历史包裹可查看，长按可重新登录" : "")
+                                .contextMenu {
+                                    if let channel = item.channel {
+                                        Button {
+                                            loginChannel = channel
+                                        } label: {
+                                            Label(
+                                                (store.accountStates[channel]?.hasCredentials == true ? "重新登录" : "登录") + channel.title,
+                                                systemImage: "arrow.right.circle"
+                                            )
+                                        }
+                                    }
+                                }
+                                .id(item)
+                            }
+                        }
+                        .padding(.horizontal, ParcelAppearance.screenPadding)
+                        .padding(.vertical, 8)
+                    }
+                    .onChange(of: selectedChannel) { value in
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                            proxy.scrollTo(value, anchor: .center)
+                        }
+                    }
+                }
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(selection.count == 0)
+
+            Divider()
+                .overlay(ParcelAppearance.divider)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
         .background(.bar)
+    }
+
+    // MARK: - Overview Glance Bar & Sync Status Strip
+
+    private func overviewGlanceBar(_ view: ListSnapshot) -> some View {
+        HStack(spacing: 10) {
+            glanceTile(
+                title: "待取件",
+                count: view.arrived.count,
+                symbol: "archivebox.fill",
+                tint: ParcelAppearance.statusReady,
+                active: category == .arrived
+            ) {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                    category = category == .arrived ? .all : .arrived
+                }
+                UISelectionFeedbackGenerator().selectionChanged()
+            }
+
+            glanceTile(
+                title: "运输中",
+                count: view.inTransit.count,
+                symbol: "shippingbox.fill",
+                tint: ParcelAppearance.statusTransit,
+                active: category == .transit
+            ) {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                    category = category == .transit ? .all : .transit
+                }
+                UISelectionFeedbackGenerator().selectionChanged()
+            }
+
+            glanceTile(
+                title: "已签收",
+                count: view.signed.count,
+                symbol: "checkmark.circle.fill",
+                tint: .secondary,
+                active: category == .signed
+            ) {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                    category = category == .signed ? .all : .signed
+                }
+                UISelectionFeedbackGenerator().selectionChanged()
+            }
+        }
+    }
+
+    private func glanceTile(
+        title: String,
+        count: Int,
+        symbol: String,
+        tint: Color,
+        active: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: symbol)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(count > 0 || active ? tint : Color.secondary)
+                        .accessibilityHidden(true)
+                    Text(title)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                Text("\(count)")
+                    .font(.system(.title2, design: .rounded).bold().monospacedDigit())
+                    .foregroundStyle(count > 0 ? (tint == .secondary ? Color.primary : tint) : Color.secondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
+            .parcelCard(
+                radius: 14,
+                border: active ? (tint == .secondary ? ParcelAppearance.brandBorder : tint.opacity(0.45)) : ParcelAppearance.cardBorder
+            )
+        }
+        .buttonStyle(ParcelPressButtonStyle(scale: 0.97))
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .accessibilityLabel("\(title) \(count) 件")
+    }
+
+    private var syncStatusBar: some View {
+        HStack(spacing: 8) {
+            if store.isLoading {
+                ProgressView()
+                    .scaleEffect(0.75)
+                Text("正在同步快递…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if let last = store.lastUpdated {
+                Image(systemName: "clock")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+                Text("更新于 " + last.formatted(.dateTime.month().day().hour().minute().locale(Locale(identifier: "zh_CN"))))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else {
+                Text("下拉或点右侧刷新")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 4)
+
+            if !store.expiredChannels.isEmpty {
+                Button {
+                    showLogin = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                        Text("\(store.expiredChannels.count) 个过期")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(ParcelAppearance.statusAmber)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(ParcelAppearance.statusAmberSurface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(ParcelAppearance.statusAmberBorder, lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                Task { await store.refresh() }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption.weight(.semibold))
+                    Text("刷新")
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(store.isLoading ? Color.secondary : ParcelAppearance.brand)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(ParcelAppearance.brandSoft, in: Capsule())
+                .frame(minHeight: 32)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(ParcelPressButtonStyle(scale: 0.96))
+            .disabled(store.isLoading)
+            .accessibilityLabel("刷新全部包裹")
+        }
+        .padding(.horizontal, 4)
+    }
+
+    // MARK: - Banners
+
+    private func syncErrorBanner(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(ParcelAppearance.statusAmber)
+                    .accessibilityHidden(true)
+                Text("同步提示")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Button {
+                    store.errorMessage = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭提示")
+            }
+
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 10) {
+                Button("重试同步") {
+                    Task { await store.refresh() }
+                }
+                .buttonStyle(ParcelTonalButtonStyle(tint: ParcelAppearance.statusAmber))
+                .disabled(store.isLoading)
+
+                if store.needsLogin {
+                    Button("账号管理") { showLogin = true }
+                        .buttonStyle(ParcelTonalButtonStyle(tint: ParcelAppearance.brand))
+                }
+            }
+        }
+        .padding(14)
+        .parcelCard(
+            radius: 14,
+            border: ParcelAppearance.statusAmberBorder,
+            fill: ParcelAppearance.statusAmberSurface
+        )
+    }
+
+    private func activeFilterBar(matchCount: Int) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "line.3.horizontal.decrease.circle.fill")
+                .font(.subheadline)
+                .foregroundStyle(ParcelAppearance.brand)
+                .accessibilityHidden(true)
+            Text("已筛选 \(parcelFilter.count) 项 · 共 \(matchCount) 件")
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button("调整") { showFilters = true }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(ParcelAppearance.brand)
+                .frame(minHeight: 32)
+            Button("清除") {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                    parcelFilter = ParcelFilter()
+                }
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .frame(minHeight: 32)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .parcelCard(radius: 12, border: ParcelAppearance.brandBorder, fill: ParcelAppearance.brandSoft)
+    }
+
+    // MARK: - Feed Content
+
+    @ViewBuilder
+    private func feedContent(_ view: ListSnapshot) -> some View {
+        switch category {
+        case .manual:
+            manualFeedSection
+        case .all:
+            if view.scoped.isEmpty {
+                emptyStateForScope(view)
+            } else {
+                parcelSection("待取件", view.arrived, accent: ParcelAppearance.statusReady, symbol: "archivebox.fill", showStationToggle: true)
+                parcelSection("运输中", view.inTransit, accent: ParcelAppearance.statusTransit, symbol: "shippingbox.fill")
+                parcelSection("已签收", view.signed, accent: .secondary, symbol: "checkmark.circle.fill", showCompactToggle: true)
+                parcelSection("我寄出的", view.sentParcels, accent: ParcelAppearance.statusAmber, symbol: "paperplane.fill")
+            }
+        case .arrived:
+            if view.arrived.isEmpty {
+                emptyStateForScope(view)
+            } else {
+                parcelSection("待取件", view.arrived, accent: ParcelAppearance.statusReady, symbol: "archivebox.fill", showStationToggle: true)
+            }
+        case .transit:
+            if view.inTransit.isEmpty {
+                emptyStateForScope(view)
+            } else {
+                parcelSection("运输中", view.inTransit, accent: ParcelAppearance.statusTransit, symbol: "shippingbox.fill")
+            }
+        case .signed:
+            if view.signed.isEmpty {
+                emptyStateForScope(view)
+            } else {
+                parcelSection("已签收", view.signed, accent: .secondary, symbol: "checkmark.circle.fill", showCompactToggle: true)
+            }
+            if !hiddenSet.isEmpty {
+                restoreArchivedButton
+            }
+        case .friend:
+            if view.friend.isEmpty {
+                emptyStateForScope(view)
+            } else {
+                parcelSection("亲友件", view.friend, accent: ParcelAppearance.statusFriend, symbol: "person.2.fill")
+            }
+        case .sent:
+            if view.sentParcels.isEmpty {
+                if selectedChannel != .all {
+                    emptyStateForScope(view)
+                } else {
+                    ParcelEmptyCard(
+                        symbol: "paperplane.fill",
+                        title: "暂无寄件记录",
+                        message: "登录中通或圆通账号后，你寄出的包裹会自动汇总在这里。",
+                        tint: ParcelAppearance.statusAmber,
+                        actionTitle: "管理账号",
+                        actionSymbol: "person.crop.circle"
+                    ) {
+                        showLogin = true
+                    }
+                }
+            } else {
+                parcelSection("我寄出的", view.sentParcels, accent: ParcelAppearance.statusAmber, symbol: "paperplane.fill")
+            }
+            if !hiddenSet.isEmpty {
+                restoreArchivedButton
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func emptyStateForScope(_ view: ListSnapshot) -> some View {
+        if store.isLoading {
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("正在加载包裹数据…")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 36)
+            .parcelCard()
+        } else if let channel = selectedChannel.channel,
+                  let state = store.accountStates[channel],
+                  view.channelTotalCount(selectedChannel) == 0,
+                  search.isEmpty && parcelFilter.isEmpty {
+            switch state {
+            case .notLoggedIn:
+                ParcelEmptyCard(
+                    symbol: ParcelAppearance.channelSymbol(channel),
+                    title: "尚未登录\(channel.title)",
+                    message: "连接\(channel.title)账号后，相关包裹和物流将自动同步。",
+                    tint: ParcelAppearance.channelColor(channel),
+                    actionTitle: "登录\(channel.title)",
+                    actionSymbol: "arrow.right.circle"
+                ) {
+                    loginChannel = channel
+                }
+            case .expired:
+                ParcelEmptyCard(
+                    symbol: "exclamationmark.circle.fill",
+                    title: "\(channel.title)登录已过期",
+                    message: "同步已暂停，重新登录后即可恢复最新包裹动态。",
+                    tint: ParcelAppearance.statusAmber,
+                    actionTitle: "重新登录\(channel.title)",
+                    actionSymbol: "arrow.clockwise"
+                ) {
+                    loginChannel = channel
+                }
+            case .saved:
+                ParcelEmptyCard(
+                    symbol: "arrow.triangle.2.circlepath",
+                    title: "\(channel.title)凭据待验证",
+                    message: "下拉刷新或点击下方按钮同步，验证账号登录状态。",
+                    tint: ParcelAppearance.brand,
+                    actionTitle: "立即同步",
+                    actionSymbol: "arrow.clockwise"
+                ) {
+                    Task { await store.refresh(channel: channel) }
+                }
+            case .failed:
+                ParcelEmptyCard(
+                    symbol: "exclamationmark.triangle.fill",
+                    title: "\(channel.title)同步失败",
+                    message: "请检查网络状态后重试，本地已缓存数据不受影响。",
+                    tint: ParcelAppearance.statusAmber,
+                    actionTitle: "重新同步",
+                    actionSymbol: "arrow.clockwise"
+                ) {
+                    Task { await store.refresh(channel: channel) }
+                }
+            case .verified:
+                ParcelEmptyCard(
+                    symbol: "shippingbox",
+                    title: "\(channel.title)暂无包裹",
+                    message: "当前没有可显示的包裹记录，可下拉刷新获取最新状态。",
+                    tint: ParcelAppearance.brand
+                )
+            }
+        } else if selectedChannel != .all && category != .all && view.channelTotalCount(selectedChannel) > 0 {
+            let total = view.channelTotalCount(selectedChannel)
+            ParcelEmptyCard(
+                symbol: "shippingbox",
+                title: "\(selectedChannel.rawValue)暂无「\(category.rawValue)」包裹",
+                message: "该渠道在其他状态下共有 \(total) 件包裹。",
+                tint: ParcelAppearance.brand,
+                actionTitle: "查看\(selectedChannel.rawValue)全部 \(total) 件",
+                actionSymbol: "list.bullet"
+            ) {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                    category = .all
+                }
+            }
+        } else if !search.isEmpty || !parcelFilter.isEmpty {
+            ParcelEmptyCard(
+                symbol: "magnifyingglass",
+                title: "没有匹配的包裹",
+                message: "试试更换关键词，或清除当前的筛选条件。",
+                tint: ParcelAppearance.brand,
+                actionTitle: parcelFilter.isEmpty ? nil : "清除筛选",
+                actionSymbol: parcelFilter.isEmpty ? nil : "xmark.circle"
+            ) {
+                parcelFilter = ParcelFilter()
+                search = ""
+            }
+        } else {
+            ParcelEmptyCard(
+                symbol: "shippingbox",
+                title: "暂无\(category == .all ? "" : category.rawValue)包裹",
+                message: "下拉刷新同步最新物流动态。",
+                tint: ParcelAppearance.brand
+            )
+        }
+    }
+
+    private var restoreArchivedButton: some View {
+        Button {
+            clearArchived()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.uturn.backward.circle")
+                    .font(.subheadline.weight(.semibold))
+                Text("恢复已归档的 \(hiddenSet.count) 件签收包裹")
+                    .font(.subheadline.weight(.medium))
+            }
+            .foregroundStyle(ParcelAppearance.brand)
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .parcelCard(radius: 14, border: ParcelAppearance.brandBorder)
+        }
+        .buttonStyle(ParcelPressButtonStyle())
+    }
+
+    // MARK: - Parcel Section & Card Rows
+
+    @ViewBuilder
+    private func parcelSection(
+        _ title: String,
+        _ items: [ParcelItem],
+        accent: Color,
+        symbol: String,
+        showStationToggle: Bool = false,
+        showCompactToggle: Bool = false
+    ) -> some View {
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    ParcelSectionHeader(title: title, count: items.count, symbol: symbol, accent: accent)
+                    if showStationToggle && items.count > 1 {
+                        Button {
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                                groupPickupByStation.toggle()
+                            }
+                            UISelectionFeedbackGenerator().selectionChanged()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: groupPickupByStation ? "mappin.and.ellipse" : "list.bullet")
+                                    .font(.caption2.weight(.semibold))
+                                Text(groupPickupByStation ? "按驿站" : "按时间")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .foregroundStyle(groupPickupByStation ? ParcelAppearance.statusReady : Color.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                groupPickupByStation ? ParcelAppearance.statusReadySurface : ParcelAppearance.muted,
+                                in: Capsule()
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(groupPickupByStation ? "当前按驿站分组，点击按时间排序" : "当前按时间排序，点击按驿站分组")
+                    }
+                    if showCompactToggle && items.count > 1 {
+                        Button {
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                                compactParcelRows.toggle()
+                            }
+                            UISelectionFeedbackGenerator().selectionChanged()
+                        } label: {
+                            Text(compactParcelRows ? "标准视图" : "紧凑视图")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(ParcelAppearance.muted, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if title == "待取件" && groupPickupByStation {
+                    ForEach(ParcelPresentation.stationGroups(items)) { group in
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "mappin.and.ellipse")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(ParcelAppearance.statusReady)
+                                    .accessibilityHidden(true)
+                                Text(group.id)
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text("\(group.parcels.count) 件")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.top, 4)
+
+                            parcelCards(group.parcels)
+                        }
+                    }
+                } else {
+                    parcelCards(items)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func parcelCards(_ items: [ParcelItem]) -> some View {
+        ForEach(items) { pkg in
+            let isReadyHighlight = pkg.isArrived && !pkg.isSigned
+            let cardBorder = isReadyHighlight ? ParcelAppearance.statusReadyBorder : ParcelAppearance.cardBorder
+            if selecting {
+                selectionCard(pkg.mailNo, border: cardBorder) {
+                    ParcelSummaryRow(parcel: pkg, note: note(for: pkg), showChevron: false, allowQuickCopy: false)
+                }
+            } else {
+                ParcelSummaryRow(
+                    parcel: pkg,
+                    note: note(for: pkg),
+                    showChevron: true,
+                    allowQuickCopy: true,
+                    onOpen: { navPath.append(pkg) },
+                    onCopied: { showToast($0) }
+                )
+                .padding(.horizontal, 14)
+                .padding(.vertical, compactParcelRows && pkg.isSigned ? 10 : 13)
+                .parcelCard(radius: ParcelAppearance.cardRadius, border: cardBorder)
+                .contextMenu {
+                    if TrackingNumberSelection.isSelectable(pkg.mailNo) {
+                        Button {
+                            selecting = true
+                            selection.add([pkg.mailNo])
+                        } label: { Label("多选运单号", systemImage: "checkmark.circle") }
+                    }
+                    Button { editNote(pkg) } label: {
+                        Label("编辑备注", systemImage: "square.and.pencil")
+                    }
+                    .disabled(store.accountScope.isEmpty)
+                    ParcelCopyMenu(parcel: pkg)
+                    if pkg.isSigned {
+                        Button {
+                            archiveParcel(pkg)
+                        } label: { Label("归档隐藏", systemImage: "archivebox") }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Manual Parcels Section
+
+    @ViewBuilder
+    private var manualFeedSection: some View {
+        if manualParcels.isEmpty {
+            ParcelEmptyCard(
+                symbol: "doc.text.magnifyingglass",
+                title: "还没有手动查询记录",
+                message: "输入运单号查询物流，成功查到的包裹会自动保存在这里方便追踪。",
+                tint: ParcelAppearance.brand,
+                actionTitle: "查询快递单号",
+                actionSymbol: "magnifyingglass"
+            ) {
+                navPath.append(Route.query(""))
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    ParcelSectionHeader(title: "手动查询", count: manualParcels.count, symbol: "doc.text.magnifyingglass", accent: ParcelAppearance.brand)
+                    Button {
+                        Task { await refreshManual(manualParcels) }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if refreshingManual {
+                                ProgressView().scaleEffect(0.75)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            Text(refreshingManual ? "刷新中" : "全部刷新")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(ParcelAppearance.brand)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(ParcelAppearance.brandSoft, in: Capsule())
+                        .frame(minHeight: 34)
+                    }
+                    .buttonStyle(ParcelPressButtonStyle(scale: 0.96))
+                    .disabled(refreshingManual)
+                }
+
+                ForEach(manualParcels) { item in
+                    if selecting {
+                        selectionCard(item.mailNo, border: ParcelAppearance.cardBorder) {
+                            manualRowContent(item)
+                        }
+                    } else {
+                        HStack(alignment: .top, spacing: 8) {
+                            Button {
+                                navPath.append(Route.query(item.mailNo))
+                            } label: {
+                                manualRowContent(item)
+                            }
+                            .buttonStyle(ParcelPressButtonStyle())
+
+                            Menu {
+                                Button {
+                                    UIPasteboard.general.string = item.mailNo
+                                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                                    showToast("已复制运单号")
+                                } label: { Label("复制运单号", systemImage: "doc.on.doc") }
+                                Button {
+                                    selecting = true
+                                    selection.add([item.mailNo])
+                                } label: { Label("多选运单号", systemImage: "checkmark.circle") }
+                                Button(role: .destructive) {
+                                    ManualStore.remove(mailNo: item.mailNo)
+                                    reloadManual()
+                                } label: { Label("删除记录", systemImage: "trash") }
+                            } label: {
+                                Image(systemName: "ellipsis")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 36, height: 36)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityLabel("更多操作")
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .parcelCard()
+                        .contextMenu {
+                            Button {
+                                selecting = true
+                                selection.add([item.mailNo])
+                            } label: {
+                                Label("多选运单号", systemImage: "checkmark.circle")
+                            }
+                            ParcelCopyButton(title: "复制运单号", value: item.mailNo)
+                            ParcelCopyButton(title: "复制快递公司", value: item.company)
+                            ParcelCopyButton(title: "复制物流信息", value: item.latest)
+                            Button(role: .destructive) {
+                                ManualStore.remove(mailNo: item.mailNo)
+                                reloadManual()
+                            } label: {
+                                Label("删除记录", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func manualRowContent(_ item: ManualParcel) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(item.mailNo)
+                    .font(.subheadline.weight(.semibold).monospaced())
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+                if !item.status.isEmpty {
+                    ParcelBadge(title: item.status, color: ParcelAppearance.brand)
+                }
+            }
+            HStack(spacing: 6) {
+                if !item.company.isEmpty {
+                    Text(item.company)
+                }
+                Text(item.updatedAt, style: .relative)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            if !item.latest.isEmpty {
+                Text(item.latest)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(ParcelAppearance.subtleInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    // MARK: - Selection Bar & Selection Card
+
+    private var selectionBar: some View {
+        VStack(spacing: 0) {
+            Divider().overlay(ParcelAppearance.divider)
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("已选 \(selection.count) 个")
+                        .font(.subheadline.weight(.semibold))
+                        .monospacedDigit()
+                    Button("清空选择") { selection.clear() }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(selection.count == 0 ? Color.secondary : ParcelAppearance.brand)
+                        .disabled(selection.count == 0)
+                }
+                Spacer(minLength: 4)
+                Menu {
+                    Button {
+                        copyPickupCodes()
+                    } label: { Label("复制取件码（\(selectedCodes.count)）", systemImage: "qrcode") }
+                        .disabled(selectedCodes.isEmpty)
+                    Button(role: .destructive) { showArchiveConfirmation = true } label: {
+                        Label("归档已签收（\(archivableSelection.count)）", systemImage: "archivebox")
+                    }
+                    .disabled(archivableSelection.isEmpty)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.title2)
+                        .foregroundStyle(ParcelAppearance.brand)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("更多批量操作")
+
+                Button {
+                    copySelection()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc.on.doc")
+                        Text("复制运单号")
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 44)
+                    .background(
+                        ParcelAppearance.brandButton.opacity(selection.count == 0 ? 0.38 : 1.0),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                }
+                .buttonStyle(ParcelPressButtonStyle(scale: 0.97))
+                .disabled(selection.count == 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.bar)
+        }
+    }
+
+    private func selectionCard<Content: View>(_ mailNo: String, border: Color, @ViewBuilder content: () -> Content) -> some View {
+        let checked = selection.contains(mailNo)
+        let selectable = TrackingNumberSelection.isSelectable(mailNo)
+        return Button {
+            selection.toggle(mailNo)
+            UISelectionFeedbackGenerator().selectionChanged()
+        } label: {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(checked ? ParcelAppearance.brand : Color.secondary.opacity(0.6))
+                    .accessibilityHidden(true)
+                content()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .parcelCard(
+                radius: ParcelAppearance.cardRadius,
+                border: checked ? ParcelAppearance.brand : border
+            )
+            .opacity(selectable ? 1.0 : 0.55)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(ParcelPressButtonStyle(scale: 0.985))
+        .disabled(!selectable)
+        .accessibilityAddTraits(checked ? .isSelected : [])
+        .accessibilityHint(checked ? "取消选择运单号" : "选择运单号")
+    }
+
+    // MARK: - Actions & Helpers
+
+    private func showToast(_ message: String) {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+            toastMessage = message
+        }
+        toastTask?.cancel()
+        toastTask = Task {
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                    toastMessage = nil
+                }
+            }
+        }
     }
 
     private func toggleVisibleSelection(_ numbers: [String], allSelected: Bool) {
@@ -527,7 +1407,9 @@ struct PackageListView: View {
 
     private func endSelection() {
         selection.clear()
-        selecting = false
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+            selecting = false
+        }
     }
 
     private func copySelection() {
@@ -564,6 +1446,7 @@ struct PackageListView: View {
         guard !key.isEmpty, !store.accountScope.isEmpty else { return }
         hiddenSet.insert(key)
         ParcelArchives.save(hiddenSet, scope: store.accountScope)
+        showToast("已归档隐藏，可在签收分类恢复")
     }
 
     private func archiveSelection() {
@@ -572,11 +1455,13 @@ struct PackageListView: View {
         hiddenSet.formUnion(numbers)
         ParcelArchives.save(hiddenSet, scope: store.accountScope)
         endSelection()
+        showToast("已归档 \(numbers.count) 件已签收包裹")
     }
 
     private func clearArchived() {
         hiddenSet.removeAll()
         ParcelArchives.save(hiddenSet, scope: store.accountScope)
+        showToast("已恢复全部归档包裹")
     }
 
     private func noteKey(for parcel: ParcelItem) -> String {
@@ -610,168 +1495,13 @@ struct PackageListView: View {
         manualParcels = ManualStore.load()
     }
 
-    private func selectionRow<Content: View>(_ mailNo: String, @ViewBuilder content: () -> Content) -> some View {
-        let checked = selection.contains(mailNo)
-        return Button {
-            selection.toggle(mailNo)
-            UISelectionFeedbackGenerator().selectionChanged()
-        } label: {
-            HStack(alignment: .center, spacing: 12) {
-                Image(systemName: checked ? "checkmark.circle.fill" : "circle")
-                    .font(.title2)
-                    .foregroundStyle(checked ? Color.accentColor : Color.secondary)
-                    .accessibilityHidden(true)
-                content()
-                Spacer(minLength: 0)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!TrackingNumberSelection.isSelectable(mailNo))
-        .accessibilityAddTraits(checked ? .isSelected : [])
-        .accessibilityHint(checked ? "取消选择运单号" : "选择运单号")
-    }
-
     private func reauthenticated(_ channel: PackageStore.Channel) {
         Task { await store.accountDidChange(channel) }
     }
 
-    private func isExpired(_ tab: Tab) -> Bool {
+    private func isExpired(_ tab: ChannelTab) -> Bool {
         guard let channel = tab.channel else { return false }
         return store.accountStates[channel] == .expired
-    }
-
-    private func accountChannel(_ account: ParcelAccountSource?) -> PackageStore.Channel? {
-        switch account {
-        case .cainiao: return .cainiao
-        case .jd: return .jd
-        case .pdd: return .pdd
-        case .sf: return .sf
-        case .fc: return .fc
-        case .zto: return .zto
-        case .yto: return .yto
-        case .mi: return .mi
-        case .hw: return .hw
-        default: return nil
-        }
-    }
-
-    private func accountEmptyTitle(_ account: ParcelAccountSource) -> String {
-        guard let channel = accountChannel(account) else { return "暂无匹配包裹" }
-        guard let state = store.accountStates[channel] else { return "正在检查账号" }
-        switch state {
-        case .notLoggedIn: return "尚未登录此平台"
-        case .expired: return "登录已过期，请重新登录"
-        case .saved: return "凭据待验证，请同步"
-        case .failed: return "同步失败，请重试"
-        case .verified: return "暂无匹配包裹"
-        }
-    }
-
-    @ViewBuilder
-    private func accountSection(_ account: ParcelAccountSource, items: [ParcelItem]) -> some View {
-        let received = items.filter { $0.isSentParcel != true }
-        let sent = items.filter { $0.isSentParcel == true }
-        let message = accountEmptyTitle(account)
-        // Cached parcels remain the primary content even if the account has expired.
-        // Only show an inline account action when there is no matching parcel to browse.
-        if !store.isLoading && items.isEmpty {
-            Section {
-                Text(message)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                if let channel = accountChannel(account), store.accountStates[channel] == .expired {
-                    Button {
-                        loginChannel = channel
-                    } label: {
-                        Label("重新登录" + channel.title, systemImage: "arrow.right.circle")
-                    }
-                } else if let channel = accountChannel(account), store.accountStates[channel] == .notLoggedIn {
-                    Button {
-                        loginChannel = channel
-                    } label: {
-                        Label("登录" + channel.title, systemImage: "person.crop.circle")
-                    }
-                }
-            }
-        }
-        section("待取件", received.filter { $0.isArrived && !$0.isSigned }.sorted { $0.time > $1.time })
-        section("运输中", received.filter { !$0.isArrived && !$0.isSigned }.sorted { $0.time > $1.time })
-        section("已签收", received.filter { $0.isSigned }.sorted { $0.signedSortKey > $1.signedSortKey })
-        section("我寄出的", sent.sorted { max($0.time, $0.consignDate) > max($1.time, $1.consignDate) })
-    }
-
-    @ViewBuilder
-    private var manualSection: some View {
-        if manualParcels.isEmpty {
-            Section("手动查询") {
-                Text("在快递查询里查成功的单号会自动加到这里")
-                    .foregroundStyle(.secondary)
-            }
-        } else {
-            Section("手动查询（\(manualParcels.count)）") {
-                Button {
-                    Task { await refreshManual(manualParcels) }
-                } label: {
-                    if refreshingManual {
-                        HStack { ProgressView(); Text("刷新中…") }
-                    } else {
-                        Label("全部刷新", systemImage: "arrow.clockwise")
-                    }
-                }
-                .disabled(refreshingManual)
-                ForEach(manualParcels) { item in
-                    if selecting {
-                        selectionRow(item.mailNo) { manualRow(item) }
-                    } else {
-                        NavigationLink {
-                            QueryView(initialMailNo: item.mailNo, onSaved: { reloadManual() })
-                        } label: {
-                            manualRow(item)
-                        }
-                        .contextMenu {
-                            Button {
-                                selecting = true
-                                selection.add([item.mailNo])
-                            } label: {
-                                Label("多选运单号", systemImage: "checkmark.circle")
-                            }
-                            ParcelCopyButton(title: "复制运单号", value: item.mailNo)
-                            ParcelCopyButton(title: "复制快递公司", value: item.company)
-                            ParcelCopyButton(title: "复制物流信息", value: item.latest)
-                        }
-                        .swipeActions {
-                            Button("删除", role: .destructive) {
-                                ManualStore.remove(mailNo: item.mailNo)
-                                reloadManual()
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func manualRow(_ item: ManualParcel) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(item.mailNo).font(.headline).monospaced()
-                Spacer()
-                if !item.status.isEmpty {
-                    Text(item.status).font(.subheadline.bold()).foregroundStyle(.blue)
-                }
-            }
-            HStack(spacing: 6) {
-                if !item.company.isEmpty { Text(item.company) }
-                Text(item.updatedAt, style: .relative)
-            }
-            .font(.caption).foregroundStyle(.secondary)
-            if !item.latest.isEmpty {
-                Text(item.latest).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-            }
-        }
-        .padding(.vertical, 2)
     }
 
     private func refreshManual(_ items: [ManualParcel]) async {
@@ -812,52 +1542,6 @@ struct PackageListView: View {
                 }
             } catch {
                 if Task.isCancelled || RequestCancellation.isCancellation(error) { return }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func section(_ title: String, _ items: [ParcelItem]) -> some View {
-        if !items.isEmpty {
-            if title == "待取件" && groupPickupByStation {
-                ForEach(ParcelPresentation.stationGroups(items)) { group in
-                    Section("\(group.id)（\(group.parcels.count)）") {
-                        parcelRows(group.parcels)
-                    }
-                }
-            } else {
-                Section("\(title)（\(items.count)）") {
-                    parcelRows(items)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func parcelRows(_ items: [ParcelItem]) -> some View {
-        ForEach(items) { pkg in
-            if selecting {
-                selectionRow(pkg.mailNo) { ParcelSummaryRow(parcel: pkg, note: note(for: pkg)) }
-            } else {
-                NavigationLink(value: pkg) { ParcelSummaryRow(parcel: pkg, note: note(for: pkg)) }
-                    .contextMenu {
-                        if TrackingNumberSelection.isSelectable(pkg.mailNo) {
-                            Button {
-                                selecting = true
-                                selection.add([pkg.mailNo])
-                            } label: { Label("多选运单号", systemImage: "checkmark.circle") }
-                        }
-                        Button { editNote(pkg) } label: {
-                            Label("编辑备注", systemImage: "square.and.pencil")
-                        }
-                        .disabled(store.accountScope.isEmpty)
-                        ParcelCopyMenu(parcel: pkg)
-                        if pkg.isSigned {
-                            Button {
-                                archiveParcel(pkg)
-                            } label: { Label("归档隐藏", systemImage: "archivebox") }
-                        }
-                    }
             }
         }
     }

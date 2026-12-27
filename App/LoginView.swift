@@ -9,21 +9,42 @@ struct LoginView: View {
 
     var body: some View {
         NavigationStack {
-            TaobaoWebView()
-                .navigationTitle("登录淘宝账号")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("取消") { dismiss() }
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("登录完成") {
-                            SessionLedger.reset("cainiao")
-                            dismiss()
-                            onDone()
-                        }
-                    }
+            VStack(spacing: 0) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(ParcelAppearance.brand)
+                        .padding(.top, 1)
+                        .accessibilityHidden(true)
+                    Text("在淘宝网页完成登录并看到订单列表后，点右上角「登录完成」。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(ParcelAppearance.canvas)
+
+                Divider().overlay(ParcelAppearance.divider)
+
+                TaobaoWebView()
+            }
+            .navigationTitle("登录淘宝账号")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("登录完成") {
+                        SessionLedger.reset("cainiao")
+                        dismiss()
+                        onDone()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
         }
     }
 }
