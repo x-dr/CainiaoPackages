@@ -317,46 +317,11 @@ struct PackageListView: View {
         let allVisibleSelected = selecting && !visibleNumbers.isEmpty && visibleNumbers.allSatisfy { selection.contains($0) }
 
         NavigationStack(path: $navPath) {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    // 1. Sync Error Banner
-                    if let message = store.errorMessage, category != .manual {
-                        syncErrorBanner(message)
-                    }
-
-                    // 2. Active Filter Pill Bar
-                    if category != .manual && !parcelFilter.isEmpty {
-                        activeFilterBar(matchCount: view.scoped.count)
-                    }
-
-                    // 3. Glance Overview & Live Sync Bar (when browsing connected accounts)
-                    if category != .manual && store.hasAccount {
-                        if (category == .active || category == .all) && search.isEmpty && parcelFilter.isEmpty {
-                            overviewGlanceBar(view)
-                        }
-                        syncStatusBar
-                    }
-
-                    // 4. Onboarding Card when no account connected yet
-                    if store.accountStatusLoaded && !store.hasAccount && category != .manual {
-                        ParcelEmptyCard(
-                            symbol: "shippingbox.fill",
-                            title: "连接你的快递账号",
-                            message: "统一追踪淘宝、京东、拼多多、顺丰、丰巢、中通、圆通等 9 大渠道，凭据仅保存于本机。",
-                            tint: ParcelAppearance.brand,
-                            actionTitle: "去连接账号",
-                            actionSymbol: "person.crop.circle.badge.plus"
-                        ) {
-                            showLogin = true
-                        }
-                    } else {
-                        // 5. Main Content Feed
-                        feedContent(view)
-                    }
-                }
-                .padding(.horizontal, ParcelAppearance.screenPadding)
-                .padding(.top, 12)
-                .padding(.bottom, selecting ? 24 : 32)
+            VStack(spacing: 0) {
+                // 让筛选栏独立布局，避免下拉和切换分类时改变列表的顶部 inset。
+                stickyFilterHeader(view)
+                    .fixedSize(horizontal: false, vertical: true)
+                packageFeed(view)
             }
             .background(ParcelAppearance.canvas.ignoresSafeArea())
             .navigationTitle("我的快递")
@@ -370,17 +335,7 @@ struct PackageListView: View {
                     QueryView(initialMailNo: initial, onSaved: { reloadManual() })
                 }
             }
-            .safeAreaInset(edge: .top, spacing: 0) {
-                stickyFilterHeader(view)
-            }
-            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "运单号 / 商品 / 店铺 / 收件人")
-            .refreshable {
-                if category == .manual {
-                    await refreshManual(manualParcels)
-                } else {
-                    await store.refresh()
-                }
-            }
+            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "运单号 / 商品 / 店铺 / 收件人")
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if selecting { selectionBar }
             }
@@ -511,6 +466,69 @@ struct PackageListView: View {
         .onDisappear {
             toastTask?.cancel()
             toastTask = nil
+        }
+    }
+
+    @ViewBuilder
+    private func packageFeed(_ view: ListSnapshot) -> some View {
+        let feed = ScrollView(.vertical) {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                // 1. Sync Error Banner
+                if let message = store.errorMessage, category != .manual {
+                    syncErrorBanner(message)
+                }
+
+                // 2. Active Filter Pill Bar
+                if category != .manual && !parcelFilter.isEmpty {
+                    activeFilterBar(matchCount: view.scoped.count)
+                }
+
+                // 3. Glance Overview & Live Sync Bar (when browsing connected accounts)
+                if category != .manual && store.hasAccount {
+                    if (category == .active || category == .all) && search.isEmpty && parcelFilter.isEmpty {
+                        overviewGlanceBar(view)
+                    }
+                    syncStatusBar
+                }
+
+                // 4. Onboarding Card when no account connected yet
+                if store.accountStatusLoaded && !store.hasAccount && category != .manual {
+                    ParcelEmptyCard(
+                        symbol: "shippingbox.fill",
+                        title: "连接你的快递账号",
+                        message: "统一追踪淘宝、京东、拼多多、顺丰、丰巢、中通、圆通等 9 大渠道，凭据仅保存于本机。",
+                        tint: ParcelAppearance.brand,
+                        actionTitle: "去连接账号",
+                        actionSymbol: "person.crop.circle.badge.plus"
+                    ) {
+                        showLogin = true
+                    }
+                } else {
+                    // 5. Main Content Feed
+                    feedContent(view)
+                }
+            }
+            .padding(.horizontal, ParcelAppearance.screenPadding)
+            .padding(.top, 12)
+            .padding(.bottom, selecting ? 24 : 32)
+        }
+        .refreshable { await requestListRefresh() }
+
+        if #available(iOS 16.4, *) {
+            feed.scrollBounceBehavior(.always, axes: .vertical)
+        } else {
+            feed
+        }
+    }
+
+    // 下拉控件只负责触发，进度由列表内的同步栏显示，慢渠道不会撑住列表顶部。
+    @MainActor
+    private func requestListRefresh() {
+        if category == .manual {
+            let items = manualParcels
+            Task { await refreshManual(items) }
+        } else {
+            Task { await store.refresh() }
         }
     }
 
@@ -809,7 +827,7 @@ struct PackageListView: View {
             }
 
             Button {
-                Task { await store.refresh() }
+                requestListRefresh()
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.clockwise")
@@ -1361,7 +1379,7 @@ struct PackageListView: View {
                 HStack {
                     ParcelSectionHeader(title: "手动查询", count: manualParcels.count, symbol: "doc.text.magnifyingglass", accent: ParcelAppearance.brand)
                     Button {
-                        Task { await refreshManual(manualParcels) }
+                        requestListRefresh()
                     } label: {
                         HStack(spacing: 5) {
                             if refreshingManual {
@@ -1639,7 +1657,9 @@ struct PackageListView: View {
         return store.accountStates[channel] == .expired
     }
 
+    @MainActor
     private func refreshManual(_ items: [ManualParcel]) async {
+        guard !refreshingManual, !items.isEmpty else { return }
         refreshingManual = true
         defer { refreshingManual = false; reloadManual() }
         for item in items {
