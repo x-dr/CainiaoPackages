@@ -16,6 +16,7 @@ struct QueryView: View {
     @State private var company = ""
     @State private var status = ""
     @State private var nodes: [TraceNode] = []
+    @State private var sfDetail: SFWaybillDetail?
     @State private var loading = false
     @State private var error: String?
     @State private var queried = ""
@@ -39,6 +40,9 @@ struct QueryView: View {
 
                 if !queried.isEmpty {
                     resultSummaryCard
+                    if let sfDetail, !sfDetail.isEmpty {
+                        sfDetailCard(sfDetail)
+                    }
                     traceTimelineCard
                 }
 
@@ -250,6 +254,39 @@ struct QueryView: View {
         .parcelCard()
     }
 
+    @ViewBuilder
+    private func sfDetailCard(_ detail: SFWaybillDetail) -> some View {
+        let rows: [(String, String, Bool)] = [
+            ("线路", detail.route, false),
+            ("揽收时间", detail.consignedAt, true),
+            ("费用明细", detail.feeSummary, true),
+            ("寄件地址", detail.consignorAddress, false),
+            ("收件地址", detail.addresseeAddress, false),
+            ("取件地址", detail.pickupAddress, false),
+            ("快递员", detail.courierName, false),
+            ("快递员电话", detail.courierPhone, true)
+        ].filter { !$0.1.isEmpty }
+
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                ParcelSectionHeader(title: "运单详情", symbol: "doc.text", accent: .secondary)
+                VStack(spacing: 0) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                        CopyableParcelField(row.0, value: row.1, monospaced: row.2) {
+                            showToast($0)
+                        }
+                        if index < rows.count - 1 {
+                            Divider().overlay(ParcelAppearance.divider)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 4)
+                .parcelCard()
+            }
+        }
+    }
+
     private var traceTimelineCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             ParcelSectionHeader(
@@ -409,6 +446,7 @@ struct QueryView: View {
         company = ""
         status = ""
         nodes = []
+        sfDetail = nil
         error = nil
         saved = false
         loading = true
@@ -420,7 +458,9 @@ struct QueryView: View {
         defer { if request == work { loading = false } }
         do {
             try Task.checkCancellation()
+            async let sfDetailTask = fetchSFDetailIfNeeded(mailNo: work.mailNo)
             let result = try await fetchMultiChannelTrace(mailNo: work.mailNo)
+            let fetchedSFDetail = await sfDetailTask
             try Task.checkCancellation()
             guard request == work else { return }
             // Only fill metadata from an exact waybill match; never infer company
@@ -430,6 +470,7 @@ struct QueryView: View {
             company = result.company.isEmpty ? (cached?.company ?? manual?.company ?? "") : result.company
             status = result.status.isEmpty ? (cached?.statusText ?? manual?.status ?? "") : result.status
             nodes = result.nodes
+            sfDetail = fetchedSFDetail
             if !nodes.isEmpty {
                 ManualStore.upsert(ManualParcel(
                     mailNo: work.mailNo, company: company, status: status,
@@ -447,6 +488,13 @@ struct QueryView: View {
                 ?? (error as? CarrierError)?.errorDescription
                 ?? error.localizedDescription
         }
+    }
+
+    private func fetchSFDetailIfNeeded(mailNo: String) async -> SFWaybillDetail? {
+        guard !Task.isCancelled,
+              mailNo.uppercased().hasPrefix("SF"),
+              (try? SFClient.accountIdentity()) != nil else { return nil }
+        return await SFClient.shared.waybillDetail(mailNo: mailNo, force: true)
     }
 
     private func fetchMultiChannelTrace(mailNo: String) async throws

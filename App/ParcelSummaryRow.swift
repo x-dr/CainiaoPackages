@@ -27,14 +27,11 @@ struct ParcelBadge: View {
 struct ParcelSummaryRow: View {
     let parcel: ParcelItem
     var note: String = ""
+    var compact: Bool = false
     var showChevron: Bool = false
     var allowQuickCopy: Bool = true
     var onOpen: (() -> Void)? = nil
     var onCopied: ((String) -> Void)? = nil
-    @AppStorage("compactParcelRows") private var compact = false
-    @State private var copiedCode = false
-    @State private var copyResetTask: Task<Void, Never>?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var title: String {
         parcel.title.isEmpty ? (parcel.company.isEmpty ? "快递包裹" : parcel.company + "包裹") : parcel.title
@@ -79,16 +76,12 @@ struct ParcelSummaryRow: View {
                 Button(action: onOpen) {
                     compactRow
                 }
-                .buttonStyle(ParcelPressButtonStyle())
+                .buttonStyle(ParcelListRowButtonStyle())
             } else {
                 compactRow
             }
         } else {
             standardCardBody
-                .onDisappear {
-                    copyResetTask?.cancel()
-                    copyResetTask = nil
-                }
         }
     }
 
@@ -142,24 +135,18 @@ struct ParcelSummaryRow: View {
                 Button(action: onOpen) {
                     cardMainSections
                 }
-                .buttonStyle(ParcelPressButtonStyle())
+                .buttonStyle(ParcelListRowButtonStyle())
             } else {
                 cardMainSections
             }
 
             if hasPickupCode {
-                if allowQuickCopy {
-                    Button {
-                        copyPickupCode()
-                    } label: {
-                        pickupCodePassContent
-                    }
-                    .buttonStyle(ParcelPressButtonStyle(scale: 0.985))
-                    .accessibilityLabel("复制取件码 \(parcel.pickupCode)")
-                    .accessibilityHint(stationLine.isEmpty ? "点按复制取件码" : "\(stationLine)，点按复制取件码")
-                } else {
-                    pickupCodePassContent
-                }
+                PickupCodePassView(
+                    pickupCode: parcel.pickupCode,
+                    stationLine: stationLine,
+                    allowQuickCopy: allowQuickCopy,
+                    onCopied: onCopied
+                )
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -219,7 +206,6 @@ struct ParcelSummaryRow: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
 
                     if let shop = parcel.shopName, !shop.isEmpty {
                         HStack(spacing: 5) {
@@ -300,7 +286,7 @@ struct ParcelSummaryRow: View {
                     Text(note)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(3)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
@@ -348,7 +334,63 @@ struct ParcelSummaryRow: View {
         .contentShape(Rectangle())
     }
 
-    private var pickupCodePassContent: some View {
+    private func inlineToneTag(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.12), in: Capsule())
+    }
+
+    private func metadata(_ text: String, icon: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: icon)
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .frame(width: 14)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+        }
+    }
+}
+
+/// 仅在有取件码的卡片上创建按压与复制状态，避免上百张已签收/在途卡片各自持有状态与动画环境。
+private struct PickupCodePassView: View {
+    let pickupCode: String
+    let stationLine: String
+    let allowQuickCopy: Bool
+    var onCopied: ((String) -> Void)? = nil
+
+    @State private var copiedCode = false
+    @State private var copyResetTask: Task<Void, Never>?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Group {
+            if allowQuickCopy {
+                Button {
+                    copyPickupCode()
+                } label: {
+                    passContent
+                }
+                .buttonStyle(ParcelPressButtonStyle(scale: 0.985))
+                .accessibilityLabel("复制取件码 \(pickupCode)")
+                .accessibilityHint(stationLine.isEmpty ? "点按复制取件码" : "\(stationLine)，点按复制取件码")
+            } else {
+                passContent
+            }
+        }
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+        }
+    }
+
+    private var passContent: some View {
         HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
@@ -360,10 +402,10 @@ struct ParcelSummaryRow: View {
                 }
                 .foregroundStyle(ParcelAppearance.statusReady)
 
-                Text(parcel.pickupCode)
+                Text(pickupCode)
                     .font(.system(.title2, design: .rounded).bold().monospacedDigit())
                     .foregroundStyle(ParcelAppearance.statusReady)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(2)
 
                 if !stationLine.isEmpty {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
@@ -373,7 +415,6 @@ struct ParcelSummaryRow: View {
                         Text(stationLine)
                             .font(.caption)
                             .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .foregroundStyle(.secondary)
                     .padding(.top, 1)
@@ -408,10 +449,10 @@ struct ParcelSummaryRow: View {
     }
 
     private func copyPickupCode() {
-        guard !parcel.pickupCode.isEmpty else { return }
-        UIPasteboard.general.string = parcel.pickupCode
+        guard !pickupCode.isEmpty else { return }
+        UIPasteboard.general.string = pickupCode
         UINotificationFeedbackGenerator().notificationOccurred(.success)
-        onCopied?("已复制取件码 \(parcel.pickupCode)")
+        onCopied?("已复制取件码 \(pickupCode)")
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
             copiedCode = true
         }
@@ -424,30 +465,6 @@ struct ParcelSummaryRow: View {
                     copiedCode = false
                 }
             }
-        }
-    }
-
-    private func inlineToneTag(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(color)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.12), in: Capsule())
-    }
-
-    private func metadata(_ text: String, icon: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Image(systemName: icon)
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-                .frame(width: 14)
-                .accessibilityHidden(true)
-            Text(text)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -567,6 +584,12 @@ struct ParcelCopyMenu: View {
     var overridePickupCode: String = ""
     var overrideStation: String = ""
     var overrideStationAddress: String = ""
+    var overrideRoute: String = ""
+    var overrideConsignDate: String = ""
+    var overrideSenderAddress: String = ""
+    var overrideDetailAddress: String = ""
+    var overrideFeeSummary: String = ""
+    var overrideCourierPhone: String = ""
 
     private var effectiveMailNo: String {
         parcel.mailNo.isEmpty ? overrideMailNo : parcel.mailNo
@@ -579,6 +602,18 @@ struct ParcelCopyMenu: View {
     }
     private var effectiveStationAddress: String {
         (parcel.stationAddress?.isEmpty == false ? parcel.stationAddress! : overrideStationAddress)
+    }
+    private var effectiveRoute: String {
+        parcel.route.isEmpty ? overrideRoute : parcel.route
+    }
+    private var effectiveConsignDate: String {
+        parcel.consignDate.isEmpty ? overrideConsignDate : parcel.consignDate
+    }
+    private var effectiveDetailAddress: String {
+        parcel.detailAddress.isEmpty ? overrideDetailAddress : parcel.detailAddress
+    }
+    private var effectiveCourierPhone: String {
+        parcel.postmanMobile.isEmpty ? overrideCourierPhone : parcel.postmanMobile
     }
     private var orderNumber: String {
         guard let oid = parcel.orderId, let idx = oid.firstIndex(of: ":") else { return "" }
@@ -598,10 +633,12 @@ struct ParcelCopyMenu: View {
             ParcelCopyButton(title: "复制收件人", value: parcel.receiver)
             ParcelCopyButton(title: "复制收件号码", value: parcel.receiverPhone ?? "")
             ParcelCopyButton(title: "复制绑定备注", value: parcel.bindingRemark ?? "")
-            ParcelCopyButton(title: "复制收件地址", value: parcel.detailAddress)
+            ParcelCopyButton(title: "复制寄件地址", value: overrideSenderAddress)
+            ParcelCopyButton(title: "复制收件地址", value: effectiveDetailAddress)
             ParcelCopyButton(title: "复制驿站地址", value: effectiveStationAddress)
-            ParcelCopyButton(title: "复制快递员电话", value: parcel.postmanMobile)
+            ParcelCopyButton(title: "复制快递员电话", value: effectiveCourierPhone)
             ParcelCopyButton(title: "复制驿站电话", value: parcel.stationPhone)
+            ParcelCopyButton(title: "复制费用明细", value: overrideFeeSummary)
             ParcelCopyButton(title: "复制物流信息", value: parcel.latest)
         }
         ParcelCopyButton(title: "复制包裹摘要", value: summary)
@@ -612,10 +649,11 @@ struct ParcelCopyMenu: View {
             ("运单号", effectiveMailNo), ("订单号", orderNumber), ("快递公司", parcel.company), ("状态", parcel.statusText),
             ("商品", parcel.title), ("店铺", parcel.shopName ?? ""), ("寄件方", parcel.senderName ?? ""), ("来源", parcel.sourceDesc),
             ("收件人", parcel.receiver), ("收件号码", parcel.receiverPhone ?? ""),
-            ("绑定备注", parcel.bindingRemark ?? ""), ("线路", parcel.route),
-            ("收件地址", parcel.detailAddress), ("驿站", effectiveStation),
+            ("绑定备注", parcel.bindingRemark ?? ""), ("线路", effectiveRoute), ("揽收时间", effectiveConsignDate),
+            ("寄件地址", overrideSenderAddress), ("收件地址", effectiveDetailAddress), ("驿站", effectiveStation),
             ("格口", parcel.boxSpot ?? ""), ("驿站地址", effectiveStationAddress),
-            ("快递员电话", parcel.postmanMobile), ("驿站电话", parcel.stationPhone), ("最新物流", parcel.latest)
+            ("费用明细", overrideFeeSummary),
+            ("快递员电话", effectiveCourierPhone), ("驿站电话", parcel.stationPhone), ("最新物流", parcel.latest)
         ]
         if !parcel.isSigned { fields.append(("取件码", effectivePickupCode)) }
         return fields.filter { !$0.1.isEmpty }.map { "\($0.0)：\($0.1)" }.joined(separator: "\n")

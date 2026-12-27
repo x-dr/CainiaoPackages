@@ -382,6 +382,31 @@ precondition(ParcelAccountSource.sf.matches(sfItem))
 let sfDone = SFParcelParser.parse(["waybillno": "SF0000000002", "waybillStatus": 4, "endTime": "2026-12-21 18:00:00"])!
 precondition(sfDone.isSigned && sfDone.signedDate == "2026-12-21 18:00:00")
 precondition(SFParcelParser.parse(["waybillno": "SF0000000003", "waybillStatus": 99]) == nil)
+let sfDelivering = SFParcelParser.parse(["waybillno": "SF0000000004", "waybillStatus": 3])!
+precondition(sfDelivering.isDelivering && !sfDelivering.isArrived && !sfDelivering.isSigned)
+let sfDetail = SFParcelParser.parseDetail([
+    "consignedTm": "2026-12-27 07:45:01",
+    "deliverEmpCode": "",
+    "consigneeEmpCode": "100001",
+    "sourceCityName": "测试市A",
+    "destCityName": "测试市B",
+    "consignorAddr": "测试省测试市A工业园1栋",
+    "addresseeAddr": "测试省测试市B测试路1号",
+    "pickupAddr": "测试服务点",
+    "waybillFees": [
+        ["feeCode": "1", "feeName": "运费", "feeAmt": 7.0, "currencyCode": "CNY"],
+        ["feeCode": "2", "feeName": "保价费", "feeAmt": 2.5, "currencyCode": "CNY"]
+    ]
+])
+precondition(!sfDetail.isEmpty && sfDetail.consignedAt == "2026-12-27 07:45:01")
+precondition(sfDetail.route == "测试市A → 测试市B")
+precondition(sfDetail.consignorAddress == "测试省测试市A工业园1栋" && sfDetail.addresseeAddress == "测试省测试市B测试路1号")
+precondition(sfDetail.pickupAddress == "测试服务点" && sfDetail.feeSummary == "运费 ¥7 · 保价费 ¥2.5")
+let sfHiddenFee = SFParcelParser.parseDetail([
+    "isHideFee": true,
+    "waybillFees": [["feeCode": "1", "feeName": "运费", "feeAmt": 12.0, "currencyCode": "CNY"]]
+])
+precondition(sfHiddenFee.feeSummary.isEmpty)
 print("SF parser regression checks passed")
 
 

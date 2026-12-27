@@ -36,7 +36,7 @@ actor SFClient {
     private let apiBase = "https://www.sf-express.com/sf-service-core-web/service"
     private let allowedDomains = ["sf-express.com"]
     private var traceCache = ExpiringCache<[TraceNode]>()
-    private var courierCache = ExpiringCache<(name: String, phone: String)>()
+    private var detailCache = ExpiringCache<SFWaybillDetail>()
 
     static func accountIdentity() throws -> String? {
         guard let stored = try CookieJarStore.loadSession(key: "sfCookies"),
@@ -64,14 +64,14 @@ actor SFClient {
         try CookieJarStore.saveSession(StoredCookieSession(sessionId: "sf:" + anchor, cookies: working), key: key)
         SessionLedger.reset("sf")
         traceCache.clear()
-        courierCache.clear()
+        detailCache.clear()
     }
 
     func logout() throws {
         try TokenStore.clear(key: key)
         SessionLedger.reset("sf")
         traceCache.clear()
-        courierCache.clear()
+        detailCache.clear()
     }
 
     private func call(cookies: inout [StoredCookie], path: String, body: [String: Any]? = nil,
@@ -210,22 +210,27 @@ actor SFClient {
         return nodes
     }
 
-    func courierDetail(mailNo: String) async -> (name: String, phone: String)? {
+    /// 查询顺丰运单详情（揽收时间、寄收件地址、城市线路、取件地址、费用明细及派件员信息）。
+    func waybillDetail(mailNo: String, force: Bool = false) async -> SFWaybillDetail? {
         guard let identity = try? Self.accountIdentity() else { return nil }
         let normalized = mailNo.uppercased()
         let cacheKey = identity + ":" + normalized
-        if let cached = courierCache.value(for: cacheKey) { return cached }
-        guard let info = try? await withSession({ cookies, id -> (name: String, phone: String) in
-            let detail = try await call(cookies: &cookies, path: "waybill/\(normalized)/detail",
-                                        identityForLedger: id, retry: false)
-            let emp = CarrierJSON.str(detail, "deliverEmpCode")
-            guard !emp.isEmpty else { return ("", "") }
-            let query = "&courierNo=\(StrictPercentEncoding.encode(emp))&bno=\(StrictPercentEncoding.encode(normalized))"
-            let res = try await call(cookies: &cookies, path: "general/emp/query",
-                                     extraQuery: query, identityForLedger: id, retry: false)
-            return (CarrierJSON.str(res, "empName"), CarrierJSON.str(res, "telPhone"))
-        }), !info.name.isEmpty || !info.phone.isEmpty else { return nil }
-        courierCache.insert(info, for: cacheKey)
+        if !force, let cached = detailCache.value(for: cacheKey) { return cached }
+        guard let info = try? await withSession({ cookies, id -> SFWaybillDetail in
+            let raw = try await call(cookies: &cookies, path: "waybill/\(normalized)/detail",
+                                     identityForLedger: id, retry: false)
+            var detail = SFParcelParser.parseDetail(raw)
+            if !detail.deliverEmpCode.isEmpty {
+                let query = "&courierNo=\(StrictPercentEncoding.encode(detail.deliverEmpCode))&bno=\(StrictPercentEncoding.encode(normalized))"
+                if let res = try? await call(cookies: &cookies, path: "general/emp/query",
+                                             extraQuery: query, identityForLedger: id, retry: false) {
+                    detail.courierName = CarrierJSON.str(res, "empName")
+                    detail.courierPhone = CarrierJSON.str(res, "telPhone")
+                }
+            }
+            return detail
+        }), !info.isEmpty else { return nil }
+        detailCache.insert(info, for: cacheKey)
         return info
     }
 }

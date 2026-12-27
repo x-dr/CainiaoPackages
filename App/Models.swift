@@ -69,24 +69,38 @@ struct ParcelItem: Identifiable, Codable, Hashable {
         [receiver, bindingRemark ?? "", receiverPhone ?? ""]
             .filter { !$0.isEmpty }.joined(separator: " · ")
     }
+    private static let negativeSignedWords = [
+        "未签收", "待签收", "拒签", "拒收", "拒绝签收", "签收失败",
+        "签收异常", "签收中", "未妥投", "未送达", "未取件", "待取件",
+        "待确认签收", "未完成", "待完成", "部分完成", "待收货", "等待收货"
+    ]
+    private static let signedCodes: Set<String> = [
+        "SIGN", "SIGNED", "DELIVERED", "FINISH", "FINISHED", "DONE", "RECEIVED"
+    ]
+    private static let exactSignedDescriptions: Set<String> = [
+        "签收", "完成", "已完成", "订单完成", "交易完成",
+        "服务完成", "配送完成", "送达", "已送达", "已收货"
+    ]
+    private static let signedDescriptionKeywords = [
+        "已签收", "本人签收", "代签收", "签收成功", "已取件", "妥投"
+    ]
+
     var isSigned: Bool {
         let code = statusCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let description = status.trimmingCharacters(in: .whitespacesAndNewlines)
         // 未签收、拒收、签收失败、未完成等描述不能按“包含签收/完成”直接归类。
-        let negative = ["未签收", "待签收", "拒签", "拒收", "拒绝签收", "签收失败",
-                        "签收异常", "签收中", "未妥投", "未送达", "未取件", "待取件",
-                        "待确认签收", "未完成", "待完成", "部分完成", "待收货", "等待收货"]
-        if negative.contains(where: { description.contains($0) }) { return false }
-        if ["SIGN", "SIGNED", "DELIVERED", "FINISH", "FINISHED", "DONE", "RECEIVED"]
-            .contains(code) { return true }
-        return description == "签收" || description == "完成" || description == "已完成"
-            || description == "订单完成" || description == "交易完成"
-            || description == "服务完成" || description == "配送完成"
-            || description == "送达" || description == "已送达" || description == "已收货"
-            || description.contains("已签收")
-            || description.contains("本人签收") || description.contains("代签收")
-            || description.contains("签收成功") || description.contains("已取件")
-            || description.contains("妥投")
+        if Self.negativeSignedWords.contains(where: { description.contains($0) }) { return false }
+        if Self.signedCodes.contains(code) { return true }
+        return Self.exactSignedDescriptions.contains(description)
+            || Self.signedDescriptionKeywords.contains(where: { description.contains($0) })
+    }
+    var isDelivering: Bool {
+        guard !isSigned && !isArrived else { return false }
+        let code = statusCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if code == "DELIVERING" { return true }
+        let desc = status.trimmingCharacters(in: .whitespacesAndNewlines)
+        if desc.contains("待派") || desc.contains("未派") { return false }
+        return desc.contains("派送") || desc.contains("派件")
     }
     var statusText: String {
         if isSigned { return "已签收" }

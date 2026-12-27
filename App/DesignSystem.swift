@@ -90,17 +90,27 @@ enum ParcelAppearance {
         return 1
     }
 
+    private static let channelCainiao = dynamic(light: 0xD95B00, dark: 0xFB923C)
+    private static let channelJD = dynamic(light: 0xC81E1E, dark: 0xF87171)
+    private static let channelPDD = dynamic(light: 0xC71D4E, dark: 0xFB7185)
+    private static let channelSF = dynamic(light: 0x1F2937, dark: 0xE2E8F0)
+    private static let channelFC = dynamic(light: 0x0B7A4B, dark: 0x34D399)
+    private static let channelZTO = dynamic(light: 0x1D63D8, dark: 0x60A5FA)
+    private static let channelYTO = dynamic(light: 0x6D42C7, dark: 0xA78BFA)
+    private static let channelMi = dynamic(light: 0xCC5200, dark: 0xFB923C)
+    private static let channelHW = dynamic(light: 0xB91C1C, dark: 0xF87171)
+
     static func channelColor(_ channel: PackageStore.Channel) -> Color {
         switch channel {
-        case .cainiao: return dynamic(light: 0xD95B00, dark: 0xFB923C)
-        case .jd: return dynamic(light: 0xC81E1E, dark: 0xF87171)
-        case .pdd: return dynamic(light: 0xC71D4E, dark: 0xFB7185)
-        case .sf: return dynamic(light: 0x1F2937, dark: 0xE2E8F0)
-        case .fc: return dynamic(light: 0x0B7A4B, dark: 0x34D399)
-        case .zto: return dynamic(light: 0x1D63D8, dark: 0x60A5FA)
-        case .yto: return dynamic(light: 0x6D42C7, dark: 0xA78BFA)
-        case .mi: return dynamic(light: 0xCC5200, dark: 0xFB923C)
-        case .hw: return dynamic(light: 0xB91C1C, dark: 0xF87171)
+        case .cainiao: return channelCainiao
+        case .jd: return channelJD
+        case .pdd: return channelPDD
+        case .sf: return channelSF
+        case .fc: return channelFC
+        case .zto: return channelZTO
+        case .yto: return channelYTO
+        case .mi: return channelMi
+        case .hw: return channelHW
         }
     }
 
@@ -137,18 +147,24 @@ struct ParcelSurfaceCard: ViewModifier {
     var radius: CGFloat = ParcelAppearance.cardRadius
     var borderColor: Color = ParcelAppearance.cardBorder
     var fillColor: Color = ParcelAppearance.card
+    var elevated: Bool = true
 
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         content
-            .background(fillColor, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(borderColor, lineWidth: colorScheme == .dark ? 0.8 : 0.75)
-            )
-            .shadow(
-                color: colorScheme == .light ? Color.black.opacity(0.045) : .clear,
-                radius: 10, x: 0, y: 3
-            )
+            .background {
+                if elevated && colorScheme == .light {
+                    // 仅对纯色圆角背景形状投射轻量阴影，避免 CoreAnimation 对整张卡片子树离屏渲染。
+                    shape
+                        .fill(fillColor)
+                        .shadow(color: Color.black.opacity(0.035), radius: 5, x: 0, y: 2)
+                } else {
+                    shape.fill(fillColor)
+                }
+            }
+            .overlay {
+                shape.strokeBorder(borderColor, lineWidth: colorScheme == .dark ? 0.8 : 0.75)
+            }
     }
 }
 
@@ -156,9 +172,18 @@ extension View {
     func parcelCard(
         radius: CGFloat = ParcelAppearance.cardRadius,
         border: Color = ParcelAppearance.cardBorder,
-        fill: Color = ParcelAppearance.card
+        fill: Color = ParcelAppearance.card,
+        elevated: Bool = true
     ) -> some View {
-        modifier(ParcelSurfaceCard(radius: radius, borderColor: border, fillColor: fill))
+        modifier(ParcelSurfaceCard(radius: radius, borderColor: border, fillColor: fill, elevated: elevated))
+    }
+}
+
+/// 滚动列表卡片专用轻量按压样式：避免每个列表行都挂缩放动画层造成滑动掉帧。
+struct ParcelListRowButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.78 : 1.0)
     }
 }
 

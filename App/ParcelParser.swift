@@ -746,6 +746,26 @@ enum YTOParcelParser {
 }
 
 
+/// 顺丰官网 `waybill/{no}/detail` 返回的运单详情。
+struct SFWaybillDetail: Equatable, Sendable {
+    var consignedAt: String = ""
+    var route: String = ""
+    var consignorAddress: String = ""
+    var addresseeAddress: String = ""
+    var pickupAddress: String = ""
+    var feeSummary: String = ""
+    var deliverEmpCode: String = ""
+    var consigneeEmpCode: String = ""
+    var courierName: String = ""
+    var courierPhone: String = ""
+
+    var isEmpty: Bool {
+        consignedAt.isEmpty && route.isEmpty && consignorAddress.isEmpty
+            && addresseeAddress.isEmpty && pickupAddress.isEmpty
+            && feeSummary.isEmpty && courierName.isEmpty && courierPhone.isEmpty
+    }
+}
+
 /// 顺丰官网「运单查询」纯解析层（参考 MaYIHEI/patch sf.ts）。
 enum SFParcelParser {
     private static let statusMap: [String: (desc: String, code: String)] = [
@@ -760,6 +780,58 @@ enum SFParcelParser {
         "13": ("待派送", "TRANSPORT")
     ]
     static let logoURL = "https://img.alicdn.com/imgextra/i4/6000000002393/O1CN011TY2QUOdnU7UPBc_!!6000000002393-2-urc.png"
+
+    private static func currencyPrefix(_ code: String) -> String {
+        switch code.uppercased() {
+        case "", "CNY", "RMB": return "¥"
+        case "HKD": return "HK$"
+        case "TWD": return "NT$"
+        case "MOP": return "MOP$"
+        case "USD": return "$"
+        default: return code.uppercased() + " "
+        }
+    }
+
+    private static func formatFeeAmount(_ amount: Double) -> String {
+        let rounded = (amount * 100).rounded() / 100
+        if rounded.truncatingRemainder(dividingBy: 1) == 0 {
+            return String(format: "%.0f", rounded)
+        }
+        if (rounded * 10).truncatingRemainder(dividingBy: 1) == 0 {
+            return String(format: "%.1f", rounded)
+        }
+        return String(format: "%.2f", rounded)
+    }
+
+    static func parseDetail(_ dict: [String: Any]) -> SFWaybillDetail {
+        let sourceCity = CarrierJSON.str(dict, "sourceCityName", "originOld", "origin")
+        let destCity = CarrierJSON.str(dict, "destCityName", "destinationOld", "destination")
+        let route = [sourceCity, destCity].filter { !$0.isEmpty }.joined(separator: " → ")
+        let hideFeeFlag = CarrierJSON.str(dict, "isHideFee").lowercased()
+        let hideFee = hideFeeFlag == "true" || hideFeeFlag == "1"
+        var feeParts: [String] = []
+        if !hideFee {
+            for fee in CarrierJSON.list(dict["waybillFees"]) {
+                let rawAmt = (fee["feeAmt"] as? NSNumber)?.doubleValue
+                    ?? Double(CarrierJSON.str(fee, "feeAmt"))
+                guard let amt = rawAmt, amt.isFinite, amt > 0 else { continue }
+                let rawName = CarrierJSON.str(fee, "feeName")
+                let name = rawName.isEmpty ? (CarrierJSON.str(fee, "feeCode") == "1" ? "运费" : "费用") : rawName
+                let prefix = currencyPrefix(CarrierJSON.str(fee, "currencyCode"))
+                feeParts.append("\(name) \(prefix)\(formatFeeAmount(amt))")
+            }
+        }
+        return SFWaybillDetail(
+            consignedAt: ShanghaiTimestamp.parseEpochOrString(CarrierJSON.str(dict, "consignedTm", "consignTime")),
+            route: route,
+            consignorAddress: CarrierJSON.str(dict, "consignorAddr"),
+            addresseeAddress: CarrierJSON.str(dict, "addresseeAddr"),
+            pickupAddress: CarrierJSON.str(dict, "pickupAddr"),
+            feeSummary: feeParts.joined(separator: " · "),
+            deliverEmpCode: CarrierJSON.str(dict, "deliverEmpCode"),
+            consigneeEmpCode: CarrierJSON.str(dict, "consigneeEmpCode")
+        )
+    }
 
     static func nodes(from routes: [[String: Any]]) -> [TraceNode] {
         routes.compactMap { item -> TraceNode? in

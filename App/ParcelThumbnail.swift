@@ -2,19 +2,33 @@ import SwiftUI
 import UIKit
 import ImageIO
 
-/// Native downsampled thumbnails; bounded decoded cache + protocol-respecting HTTP cache.
-private actor ParcelImageLoader {
-    static let shared = ParcelImageLoader()
-    private let images: NSCache<NSString, UIImage> = {
+/// 线程安全的内存缩略图缓存（NSCache 本身线程安全），支持列表滚动首帧同步命中，消除反复跳线程闪烁。
+private final class ParcelImageMemoryCache: @unchecked Sendable {
+    static let shared = ParcelImageMemoryCache()
+    private let cache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
-        cache.countLimit = 180
-        cache.totalCostLimit = 12 * 1024 * 1024
+        cache.countLimit = 220
+        cache.totalCostLimit = 16 * 1024 * 1024
         return cache
     }()
+
+    func image(for url: URL) -> UIImage? {
+        cache.object(forKey: url.absoluteString as NSString)
+    }
+
+    func store(_ image: UIImage, for url: URL, cost: Int) {
+        cache.setObject(image, forKey: url.absoluteString as NSString, cost: cost)
+    }
+}
+
+/// Native downsampled thumbnails; deduplicated in-flight downloads + off-main-thread display prep + HTTP cache.
+private actor ParcelImageLoader {
+    static let shared = ParcelImageLoader()
+    private var inFlight: [URL: Task<UIImage?, Never>] = [:]
     private let session: URLSession = {
         let config = URLSessionConfiguration.default
         config.urlCache = URLCache(memoryCapacity: 4 * 1024 * 1024,
-                                   diskCapacity: 20 * 1024 * 1024,
+                                   diskCapacity: 24 * 1024 * 1024,
                                    diskPath: "parcel-thumbnails-v1")
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
@@ -25,46 +39,66 @@ private actor ParcelImageLoader {
 
     func image(for url: URL) async -> UIImage? {
         guard url.scheme?.lowercased() == "https" else { return nil }
-        let key = url.absoluteString as NSString
-        if let cached = images.object(forKey: key) { return cached }
-        do {
-            let (data, response) = try await session.data(from: url)
-            try Task.checkCancellation()
-            guard let http = response as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode), data.count <= 8 * 1024 * 1024,
-                  let source = CGImageSourceCreateWithData(data as CFData, nil),
-                  let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 220
-                  ] as CFDictionary) else { return nil }
-            let image = UIImage(cgImage: thumbnail)
-            images.setObject(image, forKey: key, cost: thumbnail.bytesPerRow * thumbnail.height)
-            return image
-        } catch { return nil }
+        if let cached = ParcelImageMemoryCache.shared.image(for: url) { return cached }
+        if let existing = inFlight[url] {
+            return await existing.value
+        }
+        let session = self.session
+        let task = Task.detached(priority: .utility) { () -> UIImage? in
+            do {
+                let (data, response) = try await session.data(from: url)
+                try Task.checkCancellation()
+                guard let http = response as? HTTPURLResponse,
+                      (200..<300).contains(http.statusCode), data.count <= 8 * 1024 * 1024,
+                      let source = CGImageSourceCreateWithData(data as CFData, nil),
+                      let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: 180
+                      ] as CFDictionary) else { return nil }
+                let raw = UIImage(cgImage: thumbnail)
+                let prepared = raw.preparingForDisplay() ?? raw
+                ParcelImageMemoryCache.shared.store(prepared, for: url, cost: thumbnail.bytesPerRow * thumbnail.height)
+                return prepared
+            } catch {
+                return nil
+            }
+        }
+        inFlight[url] = task
+        let result = await task.value
+        inFlight[url] = nil
+        return result
     }
 }
 
 struct ParcelThumbnail: View {
     let parcel: ParcelItem
     var size: CGFloat = 56
-    @State private var image: UIImage?
+    @State private var loadedImage: UIImage?
+    @State private var loadedURL: URL?
 
     private var hasProductPhoto: Bool { !parcel.imageURL.isEmpty }
     private var source: URL? { URL(string: hasProductPhoto ? parcel.imageURL : parcel.logoURL) }
     private var cornerRadius: CGFloat { size >= 50 ? 13 : 10 }
 
+    private var displayImage: UIImage? {
+        guard let url = source else { return nil }
+        if loadedURL == url, let loadedImage { return loadedImage }
+        return ParcelImageMemoryCache.shared.image(for: url)
+    }
+
     var body: some View {
         let accent = ParcelAppearance.statusColor(parcel)
+        let currentImage = displayImage
         ZStack {
-            if let image {
+            if let currentImage {
                 if hasProductPhoto {
-                    Image(uiImage: image)
+                    Image(uiImage: currentImage)
                         .resizable()
                         .scaledToFill()
                 } else {
                     Color.white
-                    Image(uiImage: image)
+                    Image(uiImage: currentImage)
                         .resizable()
                         .scaledToFit()
                         .padding(size >= 50 ? 7 : 5)
@@ -84,10 +118,21 @@ struct ParcelThumbnail: View {
         )
         .accessibilityHidden(true)
         .task(id: source) {
-            image = nil
-            guard let url = source else { return }
+            guard let url = source else {
+                if loadedImage != nil || loadedURL != nil {
+                    loadedImage = nil
+                    loadedURL = nil
+                }
+                return
+            }
+            if ParcelImageMemoryCache.shared.image(for: url) != nil {
+                return
+            }
             let loaded = await ParcelImageLoader.shared.image(for: url)
-            if !Task.isCancelled { image = loaded }
+            if !Task.isCancelled {
+                loadedImage = loaded
+                loadedURL = url
+            }
         }
     }
 }

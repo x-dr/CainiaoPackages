@@ -13,8 +13,9 @@ struct PackageListView: View {
     @State private var search = ""
     @State private var parcelFilter = ParcelFilter()
     @State private var showFilters = false
-    @State private var category: CategoryTab = .all
+    @State private var category: CategoryTab = .active
     @State private var selectedChannel: ChannelTab = .all
+    @State private var snapshot = ListSnapshot.empty
     @State private var manualParcels: [ManualParcel] = ManualStore.load()
     @State private var hiddenSet: Set<String> = []
     @State private var refreshingManual = false
@@ -38,6 +39,7 @@ struct PackageListView: View {
     }
 
     enum CategoryTab: String, CaseIterable, Identifiable {
+        case active = "进行中"
         case all = "全部"
         case arrived = "待取"
         case transit = "运输"
@@ -94,25 +96,50 @@ struct PackageListView: View {
         }
     }
 
-    /// 每次渲染仅计算一次搜索、筛选、分组与排序，避免在 Tab 计数与列表间重复计算。
+    /// 缓存筛选、分组与排序结果，仅在数据或筛选条件变化时重算，避免滚动/选择/提示条触发全量重排。
     private struct ListSnapshot {
         let searchResults: [ParcelItem]
         let filtered: [ParcelItem]
         let scoped: [ParcelItem]
         let arrived: [ParcelItem]
+        let delivering: [ParcelItem]
         let inTransit: [ParcelItem]
         let signed: [ParcelItem]
         let friend: [ParcelItem]
         let sentParcels: [ParcelItem]
+        let arrivedStationGroups: [StationParcelGroup]
         let byAccountTotal: [ParcelAccountSource: Int]
-        let byAccountInCategory: [ParcelAccountSource: Int]
+        let byAccountByCategory: [CategoryTab: [ParcelAccountSource: Int]]
+        let filteredCountByCategory: [CategoryTab: Int]
         let manualCount: Int
+
+        static let empty = ListSnapshot(
+            searchResults: [],
+            filtered: [],
+            scoped: [],
+            arrived: [],
+            delivering: [],
+            inTransit: [],
+            signed: [],
+            friend: [],
+            sentParcels: [],
+            arrivedStationGroups: [],
+            byAccountTotal: [:],
+            byAccountByCategory: [:],
+            filteredCountByCategory: [:],
+            manualCount: 0
+        )
+
+        var activeCount: Int { arrived.count + delivering.count + inTransit.count }
+        var transitCount: Int { delivering.count + inTransit.count }
+        var totalCount: Int { activeCount + signed.count + sentParcels.count }
 
         func categoryCount(_ tab: CategoryTab) -> Int {
             switch tab {
-            case .all: return arrived.count + inTransit.count + signed.count + sentParcels.count
+            case .active: return activeCount
+            case .all: return totalCount
             case .arrived: return arrived.count
-            case .transit: return inTransit.count
+            case .transit: return transitCount
             case .signed: return signed.count
             case .friend: return friend.count
             case .sent: return sentParcels.count
@@ -123,13 +150,13 @@ struct PackageListView: View {
         func channelCount(_ tab: ChannelTab, for category: CategoryTab) -> Int {
             switch tab {
             case .all:
-                return categoryItems(from: filtered, category: category).count
+                return filteredCountByCategory[category] ?? 0
             default:
                 guard let source = tab.accountSource else { return 0 }
                 if category == .all {
                     return byAccountTotal[source] ?? 0
                 }
-                return byAccountInCategory[source] ?? 0
+                return byAccountByCategory[category]?[source] ?? 0
             }
         }
 
@@ -144,9 +171,10 @@ struct PackageListView: View {
             }
             let items: [ParcelItem]
             switch category {
-            case .all: items = arrived + inTransit + signed + sentParcels
+            case .active: items = arrived + delivering + inTransit
+            case .all: items = arrived + delivering + inTransit + signed + sentParcels
             case .arrived: items = arrived
-            case .transit: items = inTransit
+            case .transit: items = delivering + inTransit
             case .signed: items = signed
             case .friend: items = friend
             case .sent: items = sentParcels
@@ -154,30 +182,22 @@ struct PackageListView: View {
             }
             return items.map(\.mailNo).filter(TrackingNumberSelection.isSelectable)
         }
-
-        private func categoryItems(from source: [ParcelItem], category: CategoryTab) -> [ParcelItem] {
-            switch category {
-            case .all: return source
-            case .arrived: return source.filter { $0.isSentParcel != true && $0.isArrived && !$0.isSigned }
-            case .transit: return source.filter { $0.isSentParcel != true && !$0.isArrived && !$0.isSigned }
-            case .signed: return source.filter { $0.isSentParcel != true && $0.isSigned }
-            case .friend: return source.filter { $0.isSentParcel != true && $0.isFriend }
-            case .sent: return source.filter { $0.isSentParcel == true }
-            case .manual: return []
-            }
-        }
     }
 
-    private func isArchived(_ parcel: ParcelItem) -> Bool {
-        guard parcel.isSigned else { return false }
+    private func isArchived(_ parcel: ParcelItem, isSigned: Bool) -> Bool {
+        guard isSigned else { return false }
         let mailKey = ParcelArchives.normalized(parcel.mailNo)
         let idKey = ParcelArchives.normalized(parcel.id)
         return (!mailKey.isEmpty && hiddenSet.contains(mailKey)) || (!idKey.isEmpty && hiddenSet.contains(idKey))
     }
 
+    private func recomputeSnapshot() {
+        snapshot = makeSnapshot()
+    }
+
     private func makeSnapshot() -> ListSnapshot {
         let keyword = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let visible = store.packages.filter { !isArchived($0) }
+        let visible = store.packages.filter { !isArchived($0, isSigned: $0.isSigned) }
         let searchResults: [ParcelItem]
         if keyword.isEmpty {
             searchResults = visible
@@ -197,63 +217,108 @@ struct PackageListView: View {
             scoped = filtered
         }
 
-        let received = scoped.filter { $0.isSentParcel != true }
-        let arrived = received.filter { $0.isArrived && !$0.isSigned }.sorted { $0.time > $1.time }
-        let inTransit = received.filter { !$0.isArrived && !$0.isSigned }.sorted { $0.time > $1.time }
-        let signed = received.filter { $0.isSigned }.sorted { $0.signedSortKey > $1.signedSortKey }
-        let friend = received.filter { $0.isFriend }.sorted { lhs, rhs in
-            if lhs.isSigned != rhs.isSigned { return !lhs.isSigned }
-            let lt = lhs.isSigned ? lhs.signedSortKey : lhs.time
-            let rt = rhs.isSigned ? rhs.signedSortKey : rhs.time
+        var arrived: [ParcelItem] = []
+        var delivering: [ParcelItem] = []
+        var inTransit: [ParcelItem] = []
+        var signed: [ParcelItem] = []
+        var friend: [ParcelItem] = []
+        var sentParcels: [ParcelItem] = []
+
+        for parcel in scoped {
+            if parcel.isSentParcel == true {
+                sentParcels.append(parcel)
+                continue
+            }
+            let isSigned = parcel.isSigned
+            if parcel.isFriend { friend.append(parcel) }
+            if isSigned {
+                signed.append(parcel)
+            } else if parcel.isArrived {
+                arrived.append(parcel)
+            } else if parcel.isDelivering {
+                delivering.append(parcel)
+            } else {
+                inTransit.append(parcel)
+            }
+        }
+
+        arrived.sort { $0.time > $1.time }
+        delivering.sort { $0.time > $1.time }
+        inTransit.sort { $0.time > $1.time }
+        signed.sort { $0.signedSortKey > $1.signedSortKey }
+        friend.sort { lhs, rhs in
+            let ls = lhs.isSigned
+            let rs = rhs.isSigned
+            if ls != rs { return !ls }
+            let lt = ls ? lhs.signedSortKey : lhs.time
+            let rt = rs ? rhs.signedSortKey : rhs.time
             return lt > rt
         }
-        let sentParcels = scoped.filter { $0.isSentParcel == true }
-            .sorted { max($0.time, $0.consignDate) > max($1.time, $1.consignDate) }
+        sentParcels.sort { max($0.time, $0.consignDate) > max($1.time, $1.consignDate) }
 
         var byAccountTotal: [ParcelAccountSource: Int] = [:]
-        var byAccountInCategory: [ParcelAccountSource: Int] = [:]
+        var byAccountByCategory: [CategoryTab: [ParcelAccountSource: Int]] = [:]
+        var filteredCountByCategory: [CategoryTab: Int] = [.all: filtered.count]
+
         for parcel in filtered {
-            let matchesCurrentCategory: Bool
-            switch category {
-            case .all: matchesCurrentCategory = true
-            case .arrived: matchesCurrentCategory = parcel.isSentParcel != true && parcel.isArrived && !parcel.isSigned
-            case .transit: matchesCurrentCategory = parcel.isSentParcel != true && !parcel.isArrived && !parcel.isSigned
-            case .signed: matchesCurrentCategory = parcel.isSentParcel != true && parcel.isSigned
-            case .friend: matchesCurrentCategory = parcel.isSentParcel != true && parcel.isFriend
-            case .sent: matchesCurrentCategory = parcel.isSentParcel == true
-            case .manual: matchesCurrentCategory = false
+            let sources = ParcelAccountSource.sources(for: parcel)
+            let isSent = parcel.isSentParcel == true
+            var matchingTabs: [CategoryTab] = []
+            if isSent {
+                matchingTabs.append(.sent)
+            } else {
+                let isSigned = parcel.isSigned
+                if parcel.isFriend { matchingTabs.append(.friend) }
+                if isSigned {
+                    matchingTabs.append(.signed)
+                } else {
+                    matchingTabs.append(.active)
+                    if parcel.isArrived {
+                        matchingTabs.append(.arrived)
+                    } else {
+                        matchingTabs.append(.transit)
+                    }
+                }
             }
-            for source in ParcelAccountSource.sources(for: parcel) {
+            for tab in matchingTabs {
+                filteredCountByCategory[tab, default: 0] += 1
+            }
+            for source in sources {
                 byAccountTotal[source, default: 0] += 1
-                if matchesCurrentCategory {
-                    byAccountInCategory[source, default: 0] += 1
+                for tab in matchingTabs {
+                    byAccountByCategory[tab, default: [:]][source, default: 0] += 1
                 }
             }
         }
+
+        let arrivedStationGroups = groupPickupByStation ? ParcelPresentation.stationGroups(arrived) : []
 
         return ListSnapshot(
             searchResults: searchResults,
             filtered: filtered,
             scoped: scoped,
             arrived: arrived,
+            delivering: delivering,
             inTransit: inTransit,
             signed: signed,
             friend: friend,
             sentParcels: sentParcels,
+            arrivedStationGroups: arrivedStationGroups,
             byAccountTotal: byAccountTotal,
-            byAccountInCategory: byAccountInCategory,
+            byAccountByCategory: byAccountByCategory,
+            filteredCountByCategory: filteredCountByCategory,
             manualCount: manualParcels.count
         )
     }
 
     var body: some View {
-        let view = makeSnapshot()
-        let visibleNumbers = view.visibleTrackingNumbers(for: category, manualParcels: manualParcels)
-        let allVisibleSelected = !visibleNumbers.isEmpty && visibleNumbers.allSatisfy { selection.contains($0) }
+        let view = snapshot
+        let visibleNumbers = selecting ? view.visibleTrackingNumbers(for: category, manualParcels: manualParcels) : []
+        let allVisibleSelected = selecting && !visibleNumbers.isEmpty && visibleNumbers.allSatisfy { selection.contains($0) }
 
         NavigationStack(path: $navPath) {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
+                LazyVStack(alignment: .leading, spacing: 12) {
                     // 1. Sync Error Banner
                     if let message = store.errorMessage, category != .manual {
                         syncErrorBanner(message)
@@ -266,7 +331,7 @@ struct PackageListView: View {
 
                     // 3. Glance Overview & Live Sync Bar (when browsing connected accounts)
                     if category != .manual && store.hasAccount {
-                        if category == .all && search.isEmpty && parcelFilter.isEmpty {
+                        if (category == .active || category == .all) && search.isEmpty && parcelFilter.isEmpty {
                             overviewGlanceBar(view)
                         }
                         syncStatusBar
@@ -423,7 +488,16 @@ struct PackageListView: View {
             }
         }
         // This task belongs to the navigation container, not a pushed-away ScrollView.
+        .onAppear { recomputeSnapshot() }
         .task { await store.refresh() }
+        .onChange(of: store.packages) { _ in recomputeSnapshot() }
+        .onChange(of: search) { _ in recomputeSnapshot() }
+        .onChange(of: parcelFilter) { _ in recomputeSnapshot() }
+        .onChange(of: selectedChannel) { _ in recomputeSnapshot() }
+        .onChange(of: hiddenSet) { _ in recomputeSnapshot() }
+        .onChange(of: notes) { _ in recomputeSnapshot() }
+        .onChange(of: manualParcels) { _ in recomputeSnapshot() }
+        .onChange(of: groupPickupByStation) { _ in recomputeSnapshot() }
         .onChange(of: scenePhase) { phase in
             if phase == .active { Task { await store.restoreSnapshot() } }
         }
@@ -432,6 +506,7 @@ struct PackageListView: View {
             noteTarget = nil
             showNoteEditor = false
             hiddenSet = ParcelArchives.load(scope: scope)
+            recomputeSnapshot()
         }
         .onDisappear {
             toastTask?.cancel()
@@ -460,12 +535,16 @@ struct PackageListView: View {
                                     HStack(spacing: 4) {
                                         Text(tab.rawValue)
                                             .font(.subheadline.weight(active ? .semibold : .medium))
+                                            .lineLimit(1)
+                                            .fixedSize()
                                         if count > 0 || active {
                                             Text("\(count)")
                                                 .font(.caption2.weight(.semibold).monospacedDigit())
+                                                .lineLimit(1)
+                                                .fixedSize()
                                                 .foregroundStyle(active ? ParcelAppearance.brand : Color.secondary)
-                                                .padding(.horizontal, 5)
-                                                .padding(.vertical, 1)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
                                                 .background(
                                                     active ? ParcelAppearance.brandSoft : ParcelAppearance.muted,
                                                     in: Capsule()
@@ -541,9 +620,13 @@ struct PackageListView: View {
                                         }
                                         Text(item.rawValue)
                                             .font(.caption.weight(active ? .semibold : .medium))
+                                            .lineLimit(1)
+                                            .fixedSize()
                                         if item != .all && count > 0 {
                                             Text("\(count)")
                                                 .font(.caption2.weight(.semibold).monospacedDigit())
+                                                .lineLimit(1)
+                                                .fixedSize()
                                                 .opacity(active ? 0.9 : 0.72)
                                         }
                                     }
@@ -610,20 +693,20 @@ struct PackageListView: View {
                 active: category == .arrived
             ) {
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-                    category = category == .arrived ? .all : .arrived
+                    category = category == .arrived ? .active : .arrived
                 }
                 UISelectionFeedbackGenerator().selectionChanged()
             }
 
             glanceTile(
-                title: "运输中",
-                count: view.inTransit.count,
-                symbol: "shippingbox.fill",
+                title: view.delivering.isEmpty ? "运输中" : "派送/运输",
+                count: view.transitCount,
+                symbol: view.delivering.isEmpty ? "shippingbox.fill" : "paperplane.fill",
                 tint: ParcelAppearance.statusTransit,
                 active: category == .transit
             ) {
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-                    category = category == .transit ? .all : .transit
+                    category = category == .transit ? .active : .transit
                 }
                 UISelectionFeedbackGenerator().selectionChanged()
             }
@@ -636,7 +719,7 @@ struct PackageListView: View {
                 active: category == .signed
             ) {
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-                    category = category == .signed ? .all : .signed
+                    category = category == .signed ? .active : .signed
                 }
                 UISelectionFeedbackGenerator().selectionChanged()
             }
@@ -836,11 +919,35 @@ struct PackageListView: View {
         switch category {
         case .manual:
             manualFeedSection
+        case .active:
+            if view.activeCount == 0 {
+                if selectedChannel == .all && search.isEmpty && parcelFilter.isEmpty && view.totalCount > 0 {
+                    ParcelEmptyCard(
+                        symbol: "checkmark.circle",
+                        title: "暂无进行中的包裹",
+                        message: "当前没有待取件、派送中或运输中的包裹，历史与寄件共 \(view.totalCount) 件。",
+                        tint: ParcelAppearance.brand,
+                        actionTitle: "查看全部 \(view.totalCount) 件",
+                        actionSymbol: "list.bullet"
+                    ) {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                            category = .all
+                        }
+                    }
+                } else {
+                    emptyStateForScope(view)
+                }
+            } else {
+                parcelSection("待取件", view.arrived, stationGroups: view.arrivedStationGroups, accent: ParcelAppearance.statusReady, symbol: "archivebox.fill", showStationToggle: true)
+                parcelSection("派送中", view.delivering, accent: ParcelAppearance.statusTransit, symbol: "paperplane.fill")
+                parcelSection("运输中", view.inTransit, accent: ParcelAppearance.statusTransit, symbol: "shippingbox.fill")
+            }
         case .all:
             if view.scoped.isEmpty {
                 emptyStateForScope(view)
             } else {
-                parcelSection("待取件", view.arrived, accent: ParcelAppearance.statusReady, symbol: "archivebox.fill", showStationToggle: true)
+                parcelSection("待取件", view.arrived, stationGroups: view.arrivedStationGroups, accent: ParcelAppearance.statusReady, symbol: "archivebox.fill", showStationToggle: true)
+                parcelSection("派送中", view.delivering, accent: ParcelAppearance.statusTransit, symbol: "paperplane.fill")
                 parcelSection("运输中", view.inTransit, accent: ParcelAppearance.statusTransit, symbol: "shippingbox.fill")
                 parcelSection("已签收", view.signed, accent: .secondary, symbol: "checkmark.circle.fill", showCompactToggle: true)
                 parcelSection("我寄出的", view.sentParcels, accent: ParcelAppearance.statusAmber, symbol: "paperplane.fill")
@@ -849,12 +956,13 @@ struct PackageListView: View {
             if view.arrived.isEmpty {
                 emptyStateForScope(view)
             } else {
-                parcelSection("待取件", view.arrived, accent: ParcelAppearance.statusReady, symbol: "archivebox.fill", showStationToggle: true)
+                parcelSection("待取件", view.arrived, stationGroups: view.arrivedStationGroups, accent: ParcelAppearance.statusReady, symbol: "archivebox.fill", showStationToggle: true)
             }
         case .transit:
-            if view.inTransit.isEmpty {
+            if view.transitCount == 0 {
                 emptyStateForScope(view)
             } else {
+                parcelSection("派送中", view.delivering, accent: ParcelAppearance.statusTransit, symbol: "paperplane.fill")
                 parcelSection("运输中", view.inTransit, accent: ParcelAppearance.statusTransit, symbol: "shippingbox.fill")
             }
         case .signed:
@@ -981,16 +1089,31 @@ struct PackageListView: View {
                 }
             }
         } else if !search.isEmpty || !parcelFilter.isEmpty {
-            ParcelEmptyCard(
-                symbol: "magnifyingglass",
-                title: "没有匹配的包裹",
-                message: "试试更换关键词，或清除当前的筛选条件。",
-                tint: ParcelAppearance.brand,
-                actionTitle: parcelFilter.isEmpty ? nil : "清除筛选",
-                actionSymbol: parcelFilter.isEmpty ? nil : "xmark.circle"
-            ) {
-                parcelFilter = ParcelFilter()
-                search = ""
+            if category != .all && view.totalCount > 0 {
+                ParcelEmptyCard(
+                    symbol: "magnifyingglass",
+                    title: "「\(category.rawValue)」中无匹配包裹",
+                    message: "在「全部」分类中找到 \(view.totalCount) 件匹配包裹。",
+                    tint: ParcelAppearance.brand,
+                    actionTitle: "查看全部 \(view.totalCount) 件",
+                    actionSymbol: "list.bullet"
+                ) {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                        category = .all
+                    }
+                }
+            } else {
+                ParcelEmptyCard(
+                    symbol: "magnifyingglass",
+                    title: "没有匹配的包裹",
+                    message: "试试更换关键词，或清除当前的筛选条件。",
+                    tint: ParcelAppearance.brand,
+                    actionTitle: parcelFilter.isEmpty ? nil : "清除筛选",
+                    actionSymbol: parcelFilter.isEmpty ? nil : "xmark.circle"
+                ) {
+                    parcelFilter = ParcelFilter()
+                    search = ""
+                }
             }
         } else {
             ParcelEmptyCard(
@@ -1025,13 +1148,41 @@ struct PackageListView: View {
     private func parcelSection(
         _ title: String,
         _ items: [ParcelItem],
+        stationGroups: [StationParcelGroup] = [],
         accent: Color,
         symbol: String,
         showStationToggle: Bool = false,
         showCompactToggle: Bool = false
     ) -> some View {
         if !items.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
+            // 直接使用 Section 挂入外层 LazyVStack（不包裹普通 VStack），保证数百张包裹卡片真正按需懒加载。
+            Section {
+                if title == "待取件" && groupPickupByStation {
+                    ForEach(stationGroups) { group in
+                        Section {
+                            parcelCards(group.parcels)
+                        } header: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "mappin.and.ellipse")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(ParcelAppearance.statusReady)
+                                    .accessibilityHidden(true)
+                                Text(group.id)
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text("\(group.parcels.count) 件")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.top, 4)
+                        }
+                    }
+                } else {
+                    parcelCards(items)
+                }
+            } header: {
                 HStack(spacing: 6) {
                     ParcelSectionHeader(title: title, count: items.count, symbol: symbol, accent: accent)
                     if showStationToggle && items.count > 1 {
@@ -1075,32 +1226,7 @@ struct PackageListView: View {
                         .buttonStyle(.plain)
                     }
                 }
-
-                if title == "待取件" && groupPickupByStation {
-                    ForEach(ParcelPresentation.stationGroups(items)) { group in
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 6) {
-                                Image(systemName: "mappin.and.ellipse")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(ParcelAppearance.statusReady)
-                                    .accessibilityHidden(true)
-                                Text(group.id)
-                                    .font(.footnote.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                Text("\(group.parcels.count) 件")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                            }
-                            .padding(.horizontal, 6)
-                            .padding(.top, 4)
-
-                            parcelCards(group.parcels)
-                        }
-                    }
-                } else {
-                    parcelCards(items)
-                }
+                .padding(.top, 2)
             }
         }
     }
@@ -1112,12 +1238,19 @@ struct PackageListView: View {
             let cardBorder = isReadyHighlight ? ParcelAppearance.statusReadyBorder : ParcelAppearance.cardBorder
             if selecting {
                 selectionCard(pkg.mailNo, border: cardBorder) {
-                    ParcelSummaryRow(parcel: pkg, note: note(for: pkg), showChevron: false, allowQuickCopy: false)
+                    ParcelSummaryRow(
+                        parcel: pkg,
+                        note: note(for: pkg),
+                        compact: compactParcelRows,
+                        showChevron: false,
+                        allowQuickCopy: false
+                    )
                 }
             } else {
                 ParcelSummaryRow(
                     parcel: pkg,
                     note: note(for: pkg),
+                    compact: compactParcelRows,
                     showChevron: true,
                     allowQuickCopy: true,
                     onOpen: { navPath.append(pkg) },
@@ -1125,7 +1258,7 @@ struct PackageListView: View {
                 )
                 .padding(.horizontal, 14)
                 .padding(.vertical, compactParcelRows && pkg.isSigned ? 10 : 13)
-                .parcelCard(radius: ParcelAppearance.cardRadius, border: cardBorder)
+                .parcelCard(radius: ParcelAppearance.cardRadius, border: cardBorder, elevated: false)
                 .contextMenu {
                     if TrackingNumberSelection.isSelectable(pkg.mailNo) {
                         Button {
@@ -1164,32 +1297,7 @@ struct PackageListView: View {
                 navPath.append(Route.query(""))
             }
         } else {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    ParcelSectionHeader(title: "手动查询", count: manualParcels.count, symbol: "doc.text.magnifyingglass", accent: ParcelAppearance.brand)
-                    Button {
-                        Task { await refreshManual(manualParcels) }
-                    } label: {
-                        HStack(spacing: 5) {
-                            if refreshingManual {
-                                ProgressView().scaleEffect(0.75)
-                            } else {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.caption.weight(.semibold))
-                            }
-                            Text(refreshingManual ? "刷新中" : "全部刷新")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .foregroundStyle(ParcelAppearance.brand)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(ParcelAppearance.brandSoft, in: Capsule())
-                        .frame(minHeight: 34)
-                    }
-                    .buttonStyle(ParcelPressButtonStyle(scale: 0.96))
-                    .disabled(refreshingManual)
-                }
-
+            Section {
                 ForEach(manualParcels) { item in
                     if selecting {
                         selectionCard(item.mailNo, border: ParcelAppearance.cardBorder) {
@@ -1202,7 +1310,7 @@ struct PackageListView: View {
                             } label: {
                                 manualRowContent(item)
                             }
-                            .buttonStyle(ParcelPressButtonStyle())
+                            .buttonStyle(ParcelListRowButtonStyle())
 
                             Menu {
                                 Button {
@@ -1229,7 +1337,7 @@ struct PackageListView: View {
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 12)
-                        .parcelCard()
+                        .parcelCard(elevated: false)
                         .contextMenu {
                             Button {
                                 selecting = true
@@ -1249,6 +1357,32 @@ struct PackageListView: View {
                         }
                     }
                 }
+            } header: {
+                HStack {
+                    ParcelSectionHeader(title: "手动查询", count: manualParcels.count, symbol: "doc.text.magnifyingglass", accent: ParcelAppearance.brand)
+                    Button {
+                        Task { await refreshManual(manualParcels) }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if refreshingManual {
+                                ProgressView().scaleEffect(0.75)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            Text(refreshingManual ? "刷新中" : "全部刷新")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(ParcelAppearance.brand)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(ParcelAppearance.brandSoft, in: Capsule())
+                        .frame(minHeight: 34)
+                    }
+                    .buttonStyle(ParcelPressButtonStyle(scale: 0.96))
+                    .disabled(refreshingManual)
+                }
+                .padding(.top, 2)
             }
         }
     }
@@ -1368,12 +1502,13 @@ struct PackageListView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .parcelCard(
                 radius: ParcelAppearance.cardRadius,
-                border: checked ? ParcelAppearance.brand : border
+                border: checked ? ParcelAppearance.brand : border,
+                elevated: false
             )
             .opacity(selectable ? 1.0 : 0.55)
             .contentShape(Rectangle())
         }
-        .buttonStyle(ParcelPressButtonStyle(scale: 0.985))
+        .buttonStyle(ParcelListRowButtonStyle())
         .disabled(!selectable)
         .accessibilityAddTraits(checked ? .isSelected : [])
         .accessibilityHint(checked ? "取消选择运单号" : "选择运单号")

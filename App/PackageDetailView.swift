@@ -15,6 +15,11 @@ struct PackageDetailView: View {
     @State private var extraStationAddress = ""
     @State private var extraCourierName = ""
     @State private var extraCourierPhone = ""
+    @State private var extraRoute = ""
+    @State private var extraConsignDate = ""
+    @State private var extraSenderAddress = ""
+    @State private var extraDetailAddress = ""
+    @State private var extraFeeSummary = ""
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
 
@@ -49,12 +54,21 @@ struct PackageDetailView: View {
     private var displayPostmanMobile: String {
         parcel.postmanMobile.isEmpty ? extraCourierPhone : parcel.postmanMobile
     }
+    private var displayRoute: String {
+        parcel.route.isEmpty ? extraRoute : parcel.route
+    }
+    private var displayConsignDate: String {
+        parcel.consignDate.isEmpty ? extraConsignDate : parcel.consignDate
+    }
+    private var displayDetailAddress: String {
+        parcel.detailAddress.isEmpty ? extraDetailAddress : parcel.detailAddress
+    }
     private var rawOrderNumber: String {
         guard let oid = parcel.orderId, let idx = oid.firstIndex(of: ":") else { return "" }
         return String(oid[oid.index(after: idx)...])
     }
     private var routeEndpoints: (String, String)? {
-        let parts = parcel.route.components(separatedBy: "→").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let parts = displayRoute.components(separatedBy: "→").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return nil }
         return (parts[0], parts[1])
     }
@@ -83,7 +97,8 @@ struct PackageDetailView: View {
             ("电商来源", parcel.sourceDesc, false),
             ("件数", parcel.goodsNum > 0 ? "\(parcel.goodsNum)" : "", false),
             ("订单创建时间", parcel.orderCreatedAt ?? "", true),
-            ("揽收时间", parcel.consignDate, true)
+            ("揽收时间", displayConsignDate, true),
+            ("费用明细", extraFeeSummary, true)
         ]
         if !parcel.isSigned {
             rows.append(("预计送达", parcel.eta, true))
@@ -97,7 +112,8 @@ struct PackageDetailView: View {
             || !(parcel.boxSpot ?? "").isEmpty
             || !displayStationAddress.isEmpty
             || !parcel.officeTime.isEmpty
-            || !parcel.detailAddress.isEmpty
+            || !extraSenderAddress.isEmpty
+            || !displayDetailAddress.isEmpty
             || !displayCourierName.isEmpty
             || !displayPostmanMobile.isEmpty
             || !parcel.stationPhone.isEmpty
@@ -141,7 +157,13 @@ struct PackageDetailView: View {
                         overrideMailNo: extraMailNo,
                         overridePickupCode: extraPickupCode,
                         overrideStation: extraStation,
-                        overrideStationAddress: extraStationAddress
+                        overrideStationAddress: extraStationAddress,
+                        overrideRoute: extraRoute,
+                        overrideConsignDate: extraConsignDate,
+                        overrideSenderAddress: extraSenderAddress,
+                        overrideDetailAddress: extraDetailAddress,
+                        overrideFeeSummary: extraFeeSummary,
+                        overrideCourierPhone: extraCourierPhone
                     )
                 } label: {
                     Image(systemName: "ellipsis.circle")
@@ -283,13 +305,13 @@ struct PackageDetailView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
                 .background(ParcelAppearance.subtleInset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            } else if !parcel.route.isEmpty {
+            } else if !displayRoute.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "arrow.left.arrow.right")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                         .accessibilityHidden(true)
-                    Text(parcel.route)
+                    Text(displayRoute)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -319,7 +341,13 @@ struct PackageDetailView: View {
                 overrideMailNo: extraMailNo,
                 overridePickupCode: extraPickupCode,
                 overrideStation: extraStation,
-                overrideStationAddress: extraStationAddress
+                overrideStationAddress: extraStationAddress,
+                overrideRoute: extraRoute,
+                overrideConsignDate: extraConsignDate,
+                overrideSenderAddress: extraSenderAddress,
+                overrideDetailAddress: extraDetailAddress,
+                overrideFeeSummary: extraFeeSummary,
+                overrideCourierPhone: extraCourierPhone
             )
         }
     }
@@ -637,7 +665,10 @@ struct PackageDetailView: View {
         if let spot = parcel.boxSpot, !spot.isEmpty { entries.append(.field("格口位置", spot, false)) }
         if !displayStationAddress.isEmpty { entries.append(.field("驿站地址", displayStationAddress, false)) }
         if !parcel.officeTime.isEmpty { entries.append(.field("驿站营业", parcel.officeTime, false)) }
-        if !parcel.detailAddress.isEmpty { entries.append(.field("详细地址", parcel.detailAddress, false)) }
+        if !extraSenderAddress.isEmpty { entries.append(.field("寄件地址", extraSenderAddress, false)) }
+        if !displayDetailAddress.isEmpty {
+            entries.append(.field(extraSenderAddress.isEmpty ? "详细地址" : "收件地址", displayDetailAddress, false))
+        }
         if !displayCourierName.isEmpty { entries.append(.field("快递员姓名", displayCourierName, false)) }
         if !displayPostmanMobile.isEmpty {
             if let url = telURL(displayPostmanMobile) {
@@ -678,6 +709,19 @@ struct PackageDetailView: View {
         }
     }
 
+    private func applySFDetail(_ detail: SFWaybillDetail) {
+        if !detail.route.isEmpty { extraRoute = detail.route }
+        if !detail.consignedAt.isEmpty { extraConsignDate = detail.consignedAt }
+        if !detail.consignorAddress.isEmpty { extraSenderAddress = detail.consignorAddress }
+        if !detail.addresseeAddress.isEmpty { extraDetailAddress = detail.addresseeAddress }
+        if !detail.pickupAddress.isEmpty && extraStationAddress.isEmpty {
+            extraStationAddress = detail.pickupAddress
+        }
+        if !detail.feeSummary.isEmpty { extraFeeSummary = detail.feeSummary }
+        if !detail.courierName.isEmpty { extraCourierName = detail.courierName }
+        if !detail.courierPhone.isEmpty { extraCourierPhone = detail.courierPhone }
+    }
+
     // MARK: - Multi-channel Trace Loading (Logic Preserved Verbatim)
 
     private func loadTrace(force: Bool = false) async {
@@ -714,21 +758,28 @@ struct PackageDetailView: View {
             }
         }
 
-        // 2. 顺丰：查官网轨迹并补查派件员信息。
-        if (source.contains("顺丰") || effectiveMailNo.uppercased().hasPrefix("SF")),
-           !effectiveMailNo.isEmpty, (try? SFClient.accountIdentity()) != nil {
+        // 2. 顺丰：并行查官网运单详情（地址/揽收时间/费用/派件员）与物流轨迹。
+        let isSFParcel = source.contains("顺丰")
+            || effectiveMailNo.uppercased().hasPrefix("SF")
+            || parcel.company.contains("顺丰")
+            || parcel.carrierCode?.uppercased() == "SF"
+        if isSFParcel, !effectiveMailNo.isEmpty, (try? SFClient.accountIdentity()) != nil {
             triedDedicatedChannel = true
-            if let man = await SFClient.shared.courierDetail(mailNo: effectiveMailNo) {
-                extraCourierName = man.name
-                extraCourierPhone = man.phone
-            }
+            async let sfDetailTask = SFClient.shared.waybillDetail(mailNo: effectiveMailNo, force: force)
+            var sfTraceNodes: [TraceNode] = []
             do {
-                let trace = try await SFClient.shared.trace(mailNo: effectiveMailNo, force: force)
-                guard !Task.isCancelled else { return }
-                if !trace.isEmpty { nodes = trace; error = nil; return }
+                sfTraceNodes = try await SFClient.shared.trace(mailNo: effectiveMailNo, force: force)
             } catch {
                 guard !Task.isCancelled, !RequestCancellation.isCancellation(error) else { return }
                 self.error = (error as? CarrierError)?.errorDescription ?? error.localizedDescription
+            }
+            let sfDetail = await sfDetailTask
+            guard !Task.isCancelled else { return }
+            if let sfDetail { applySFDetail(sfDetail) }
+            if !sfTraceNodes.isEmpty {
+                nodes = sfTraceNodes
+                error = nil
+                return
             }
         }
 
@@ -767,13 +818,13 @@ struct PackageDetailView: View {
             }
             // 若京东商城订单反查出顺丰运单且未拿到轨迹，直接用顺丰官网兜底。
             if effectiveMailNo.uppercased().hasPrefix("SF"), (try? SFClient.accountIdentity()) != nil {
-                if let man = await SFClient.shared.courierDetail(mailNo: effectiveMailNo) {
-                    extraCourierName = man.name
-                    extraCourierPhone = man.phone
-                }
-                if let trace = try? await SFClient.shared.trace(mailNo: effectiveMailNo, force: force), !trace.isEmpty {
-                    guard !Task.isCancelled else { return }
-                    nodes = trace
+                async let sfDetailTask = SFClient.shared.waybillDetail(mailNo: effectiveMailNo, force: force)
+                let sfTrace = try? await SFClient.shared.trace(mailNo: effectiveMailNo, force: force)
+                let sfDetail = await sfDetailTask
+                guard !Task.isCancelled else { return }
+                if let sfDetail { applySFDetail(sfDetail) }
+                if let sfTrace, !sfTrace.isEmpty {
+                    nodes = sfTrace
                     error = nil
                     return
                 }
