@@ -1712,3 +1712,518 @@ enum ParcelMerger {
         return result
     }
 }
+
+
+// MARK: - 粘贴 Cookie 多格式解析（纯 Foundation，支持回归测试）
+
+struct ParsedCookieItem: Equatable, Hashable {
+    var name: String
+    var value: String
+    var domain: String?
+}
+
+enum PastedCookieParser {
+    private static let setCookieAttributes: Set<String> = [
+        "domain", "path", "expires", "max-age", "samesite", "priority",
+        "partitioned", "httponly", "secure", "version", "comment", "charset"
+    ]
+    private static let ignoredHTTPHeaders: Set<String> = [
+        "host", "user-agent", "accept", "accept-encoding", "accept-language",
+        "content-type", "content-length", "origin", "referer", "referrer",
+        "connection", "keep-alive", "cache-control", "pragma", "etag", "date",
+        "server", "upgrade-insecure-requests", "x-requested-with", "x-forwarded-for",
+        "authority", "method", "path", "scheme", "dnt", "te", "vary", "location",
+        "via", "age", "expires", "last-modified", "if-none-match", "if-modified-since",
+        "authorization", "anti-content", "verifyauthtoken", "pdd-config"
+    ]
+    private static let knownColonCookieKeys: [String: String] = [
+        "pddaccesstoken": "PDDAccessToken",
+        "accesstoken": "PDDAccessToken",
+        "access_token": "PDDAccessToken",
+        "access-token": "PDDAccessToken",
+        "pdd_user_id": "pdd_user_id",
+        "pdduid": "pdd_user_id",
+        "pdduserid": "pdd_user_id",
+        "pdd-user-id": "pdd_user_id",
+        "api_uid": "api_uid",
+        "pdd_user_uin": "pdd_user_uin",
+        "_nano_fp": "_nano_fp",
+        "pdd_vds": "pdd_vds"
+    ]
+    private static let quoteChars = CharacterSet(charactersIn: "\"'“”‘’")
+    private static let curlHeaderSingleRegex = try! NSRegularExpression(pattern: #"(?i)(?:^|\s)(?:-H|--header)\s+\$?'([^']+)'"#)
+    private static let curlHeaderDoubleRegex = try! NSRegularExpression(pattern: ##"(?i)(?:^|\s)(?:-H|--header)\s+"((?:\\.|[^"\\])+)""##)
+    private static let curlCookieSingleRegex = try! NSRegularExpression(pattern: #"(?i)(?:^|\s)(?:-b|--cookie)\s+\$?'([^']+)'"#)
+    private static let curlCookieDoubleRegex = try! NSRegularExpression(pattern: ##"(?i)(?:^|\s)(?:-b|--cookie)\s+"((?:\\.|[^"\\])+)""##)
+    private static let queryUIDRegex = try! NSRegularExpression(pattern: ##"(?i)(?:[?&]|^)(?:pdduid|pdd_user_id)=(\d{4,20})(?:[&#\s"'“”‘’]|$)"##)
+    private static let fallbackTokenRegex = try! NSRegularExpression(pattern: ##"(?i)(?:^|[^A-Za-z0-9_])(?:pddaccesstoken|access[_-]?token)["'“”‘’]?\s*(?:[:=]|：|＝)\s*["'“”‘’]?([A-Za-z0-9_.\-+=/]{16,256})["'“”‘’]?"##)
+    private static let fallbackUIDRegex = try! NSRegularExpression(pattern: ##"(?i)(?:^|[^A-Za-z0-9_])(?:pdd_user_id|pdd-user-id|pdduid)["'“”‘’]?\s*(?:[:=]|：|＝)\s*["'“”‘’]?(\d{4,20})["'“”‘’]?"##)
+
+    private static func sanitize(_ raw: String) -> String {
+        var out = ""
+        out.reserveCapacity(raw.count)
+        for scalar in raw.unicodeScalars {
+            switch scalar.value {
+            case 0xFEFF, 0x200B, 0x200C, 0x200D, 0x2060:
+                continue
+            case 0x00A0:
+                out.append(" ")
+            default:
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func stripOuterQuotes(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.count >= 2, let first = s.first, let last = s.last {
+            if (first == "\"" && last == "\"")
+                || (first == "'" && last == "'")
+                || (first == "“" && last == "”")
+                || (first == "‘" && last == "’") {
+                s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                break
+            }
+        }
+        return s
+    }
+
+    private static func isValidCookieName(_ name: String) -> Bool {
+        guard !name.isEmpty, name.count <= 128 else { return false }
+        return name.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x30 && v <= 0x39)
+                || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || v == 0x5F || v == 0x2D || v == 0x2E || v == 0x24 || v == 0x7E
+        }
+    }
+
+    private static func cleanValue(_ raw: String) -> String {
+        var v = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while v.hasSuffix(",") || v.hasSuffix(";") || v.hasSuffix("；") {
+            v.removeLast()
+            v = v.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        v = stripOuterQuotes(v)
+        v = v.trimmingCharacters(in: quoteChars).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !v.isEmpty, v.uppercased() != "EXPIRED", !v.contains("\n"), !v.contains("\r") else { return "" }
+        return v
+    }
+
+    private static func domainMatches(_ candidate: String?, allowedDomains: [String]) -> Bool {
+        guard !allowedDomains.isEmpty, let candidate else { return true }
+        var clean = candidate.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+        if clean.contains("://"), let host = URL(string: candidate)?.host {
+            clean = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        }
+        guard !clean.isEmpty else { return true }
+        return allowedDomains.contains { allowed in
+            let d = allowed.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return clean == d || clean.hasSuffix("." + d)
+        }
+    }
+
+    private static func appendItem(name rawName: String, value rawValue: String, domain: String? = nil,
+                                   allowedDomains: [String], into out: inout [ParsedCookieItem]) {
+        let name = stripOuterQuotes(rawName).trimmingCharacters(in: quoteChars).trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = cleanValue(rawValue)
+        guard isValidCookieName(name), !setCookieAttributes.contains(name.lowercased()), !value.isEmpty else { return }
+        guard domainMatches(domain, allowedDomains: allowedDomains) else { return }
+        out.append(ParsedCookieItem(name: name, value: value, domain: domain))
+    }
+
+    private static func parseCookieList(_ text: String, domain: String? = nil,
+                                        allowedDomains: [String], into out: inout [ParsedCookieItem]) {
+        var working = stripOuterQuotes(text)
+        if working.lowercased().hasPrefix("document.cookie") {
+            let rest = working.dropFirst("document.cookie".count).trimmingCharacters(in: .whitespacesAndNewlines)
+            if rest.hasPrefix("=") || rest.hasPrefix("＝") {
+                working = stripOuterQuotes(String(rest.dropFirst()))
+            }
+        }
+        var segments = working.components(separatedBy: CharacterSet(charactersIn: ";；"))
+        if segments.count == 1, let only = segments.first, only.contains("&") {
+            let ampParts = only.components(separatedBy: "&")
+            let allPairs = ampParts.count >= 2 && ampParts.allSatisfy { part in
+                let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let eq = trimmed.firstIndex(where: { $0 == "=" || $0 == "＝" }) else { return false }
+                let k = stripOuterQuotes(String(trimmed[..<eq])).trimmingCharacters(in: quoteChars)
+                return isValidCookieName(k)
+            }
+            if allPairs { segments = ampParts }
+        }
+        for rawSeg in segments {
+            let seg = rawSeg.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !seg.isEmpty else { continue }
+            guard let eq = seg.firstIndex(where: { $0 == "=" || $0 == "＝" }) else { continue }
+            let name = String(seg[..<eq])
+            let value = String(seg[seg.index(after: eq)...])
+            appendItem(name: name, value: value, domain: domain, allowedDomains: allowedDomains, into: &out)
+        }
+    }
+
+    private static func parseSetCookieValue(_ text: String, allowedDomains: [String], into out: inout [ParsedCookieItem]) {
+        let parts = text.components(separatedBy: CharacterSet(charactersIn: ";；"))
+        guard let first = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let eq = first.firstIndex(where: { $0 == "=" || $0 == "＝" }) else { return }
+        var domain: String? = nil
+        for attr in parts.dropFirst() {
+            let trimmed = attr.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let aEq = trimmed.firstIndex(of: "=") else { continue }
+            if trimmed[..<aEq].trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "domain" {
+                domain = String(trimmed[trimmed.index(after: aEq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        let name = String(first[..<eq])
+        let value = String(first[first.index(after: eq)...])
+        appendItem(name: name, value: value, domain: domain, allowedDomains: allowedDomains, into: &out)
+    }
+
+    private static func extractQueryUID(in text: String) -> String? {
+        let ns = text as NSString
+        guard let match = queryUIDRegex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+              match.range(at: 1).location != NSNotFound else { return nil }
+        return ns.substring(with: match.range(at: 1))
+    }
+
+    private static func isIgnoredHeader(_ lowerKey: String) -> Bool {
+        ignoredHTTPHeaders.contains(lowerKey)
+            || lowerKey.hasPrefix(":")
+            || lowerKey.hasPrefix("sec-")
+            || lowerKey.hasPrefix("x-")
+    }
+
+    private static func parseHeaderOrCookieLine(_ rawLine: String, allowedDomains: [String],
+                                                into out: inout [ParsedCookieItem], fallbackUID: inout String) {
+        var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        while line.hasSuffix(",") {
+            line.removeLast()
+            line = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !line.isEmpty else { return }
+        if fallbackUID.isEmpty, let uid = extractQueryUID(in: line) {
+            fallbackUID = uid
+        }
+        let upper = line.uppercased()
+        if upper.hasPrefix("GET ") || upper.hasPrefix("POST ") || upper.hasPrefix("PUT ")
+            || upper.hasPrefix("DELETE ") || upper.hasPrefix("HEAD ") || upper.hasPrefix("OPTIONS ")
+            || upper.hasPrefix("PATCH ") || line.lowercased().hasPrefix("http://") || line.lowercased().hasPrefix("https://") {
+            return
+        }
+
+        let searchStart = line.hasPrefix(":") ? line.index(after: line.startIndex) : line.startIndex
+        let colonIdx = line[searchStart...].firstIndex(where: { $0 == ":" || $0 == "：" })
+        let eqIdx = line.firstIndex(where: { $0 == "=" || $0 == "＝" })
+        if let colonIdx, (eqIdx == nil || colonIdx < eqIdx!) {
+            let rawKey = String(line[..<colonIdx])
+            let rawVal = String(line[line.index(after: colonIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = stripOuterQuotes(rawKey).trimmingCharacters(in: quoteChars).trimmingCharacters(in: .whitespacesAndNewlines)
+            let lowerKey = key.lowercased()
+            if ["cookie", "cookies", "pdd_cookie", "pddcookie"].contains(lowerKey) {
+                parseCookieList(rawVal, allowedDomains: allowedDomains, into: &out)
+                return
+            }
+            if lowerKey == "set-cookie" {
+                parseSetCookieValue(rawVal, allowedDomains: allowedDomains, into: &out)
+                return
+            }
+            if let canonical = knownColonCookieKeys[lowerKey] {
+                appendItem(name: canonical, value: rawVal, allowedDomains: allowedDomains, into: &out)
+                return
+            }
+            if isIgnoredHeader(lowerKey) {
+                return
+            }
+            // 未识别的 ASCII HTTP 请求头（如 Cache-Control / Keep-Alive）不误作 Cookie；中文前缀备注则继续解析冒号后的内容。
+            if eqIdx == nil { return }
+            if !key.isEmpty && key.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) { return }
+            parseCookieList(rawVal, allowedDomains: allowedDomains, into: &out)
+            return
+        }
+        parseCookieList(line, allowedDomains: allowedDomains, into: &out)
+    }
+
+    private static func parseJSON(_ object: Any, allowedDomains: [String], into out: inout [ParsedCookieItem], depth: Int = 0) {
+        guard depth < 6 else { return }
+        if let array = object as? [Any] {
+            for element in array {
+                guard let dict = element as? [String: Any] else { continue }
+                let rawName = CarrierJSON.str(dict, "name", "key")
+                let rawVal = CarrierJSON.str(dict, "value")
+                guard !rawName.isEmpty, !rawVal.isEmpty else { continue }
+                let lower = rawName.lowercased()
+                let domain = CarrierJSON.str(dict, "domain", "host", "url")
+                let domOpt = domain.isEmpty ? nil : domain
+                if ["cookie", "cookies"].contains(lower) {
+                    parseCookieList(rawVal, domain: domOpt, allowedDomains: allowedDomains, into: &out)
+                } else if lower == "set-cookie" {
+                    parseSetCookieValue(rawVal, allowedDomains: allowedDomains, into: &out)
+                } else if let canonical = knownColonCookieKeys[lower] {
+                    appendItem(name: canonical, value: rawVal, domain: domOpt, allowedDomains: allowedDomains, into: &out)
+                } else if !isIgnoredHeader(lower) {
+                    appendItem(name: rawName, value: rawVal, domain: domOpt, allowedDomains: allowedDomains, into: &out)
+                }
+            }
+            return
+        }
+        guard let dict = object as? [String: Any] else { return }
+        if let singleName = (dict["name"] as? String) ?? (dict["key"] as? String), !singleName.isEmpty,
+           dict["value"] != nil {
+            parseJSON([dict], allowedDomains: allowedDomains, into: &out, depth: depth + 1)
+            return
+        }
+        for containerKey in ["cookies", "data", "list", "headers", "request"] {
+            if let nested = dict[containerKey], (nested is [Any] || nested is [String: Any]) {
+                parseJSON(nested, allowedDomains: allowedDomains, into: &out, depth: depth + 1)
+            }
+        }
+        for key in dict.keys.sorted() {
+            let lower = key.lowercased()
+            let val = dict[key]
+            if val is [Any] || val is [String: Any] || val is Bool || val is NSNull {
+                if lower == "set-cookie", let arr = val as? [String] {
+                    for s in arr { parseSetCookieValue(s, allowedDomains: allowedDomains, into: &out) }
+                }
+                continue
+            }
+            let strVal = CarrierJSON.str(dict, key)
+            guard !strVal.isEmpty else { continue }
+            if ["cookie", "cookies", "pdd_cookie", "pddcookie"].contains(lower) {
+                parseCookieList(strVal, allowedDomains: allowedDomains, into: &out)
+            } else if lower == "set-cookie" {
+                parseSetCookieValue(strVal, allowedDomains: allowedDomains, into: &out)
+            } else if let canonical = knownColonCookieKeys[lower] {
+                appendItem(name: canonical, value: strVal, allowedDomains: allowedDomains, into: &out)
+            } else if !isIgnoredHeader(lower) && !["cookies", "data", "list", "headers", "request"].contains(lower) {
+                if !strVal.contains("://") && !strVal.contains(" ") {
+                    appendItem(name: key, value: strVal, allowedDomains: allowedDomains, into: &out)
+                }
+            }
+        }
+    }
+
+    private static func parseCurl(_ text: String, allowedDomains: [String]) -> [ParsedCookieItem] {
+        var flattened = text
+            .replacingOccurrences(of: "\\\r\n", with: " ")
+            .replacingOccurrences(of: "\\\n", with: " ")
+            .replacingOccurrences(of: "^\r\n", with: " ")
+            .replacingOccurrences(of: "^\n", with: " ")
+        if flattened.contains("^\"") {
+            flattened = flattened.replacingOccurrences(of: "^\"", with: "\"")
+        }
+        var out: [ParsedCookieItem] = []
+        var fallbackUID = extractQueryUID(in: flattened) ?? ""
+        let ns = flattened as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+
+        for regex in [curlCookieSingleRegex, curlCookieDoubleRegex] {
+            for m in regex.matches(in: flattened, range: fullRange) where m.range(at: 1).location != NSNotFound {
+                let captured = ns.substring(with: m.range(at: 1)).replacingOccurrences(of: "\\\"", with: "\"")
+                parseCookieList(captured, allowedDomains: allowedDomains, into: &out)
+            }
+        }
+        for regex in [curlHeaderSingleRegex, curlHeaderDoubleRegex] {
+            for m in regex.matches(in: flattened, range: fullRange) where m.range(at: 1).location != NSNotFound {
+                let captured = ns.substring(with: m.range(at: 1)).replacingOccurrences(of: "\\\"", with: "\"")
+                parseHeaderOrCookieLine(captured, allowedDomains: allowedDomains, into: &out, fallbackUID: &fallbackUID)
+            }
+        }
+        if !fallbackUID.isEmpty && !out.contains(where: { ["pdd_user_id", "pdduid"].contains($0.name.lowercased()) }) {
+            out.append(ParsedCookieItem(name: "pdd_user_id", value: fallbackUID, domain: nil))
+        }
+        return deduplicate(out)
+    }
+
+    private static func deduplicate(_ items: [ParsedCookieItem]) -> [ParsedCookieItem] {
+        var indexByKey: [String: Int] = [:]
+        var result: [ParsedCookieItem] = []
+        for item in items {
+            let key = item.name.lowercased()
+            if let existingIdx = indexByKey[key] {
+                // 显式 PDDAccessToken 优先保留，其余取后者（如较新的 Set-Cookie）。
+                if result[existingIdx].name == "PDDAccessToken" && item.name != "PDDAccessToken" {
+                    continue
+                }
+                result[existingIdx] = item
+            } else {
+                indexByKey[key] = result.count
+                result.append(item)
+            }
+        }
+        return result
+    }
+
+    static func parse(_ rawText: String, allowedDomains: [String] = []) -> [ParsedCookieItem] {
+        var cleaned = sanitize(rawText)
+        guard !cleaned.isEmpty else { return [] }
+
+        // 兼容被 JSON 字符串二次转义包裹的内容（如 "\"api_uid=1; PDDAccessToken=xxx\""）。
+        if cleaned.hasPrefix("\"") && cleaned.hasSuffix("\"") && cleaned.count >= 2,
+           let data = cleaned.data(using: .utf8),
+           let unescaped = (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) as? String {
+            let trimmedUnescaped = sanitize(unescaped)
+            if !trimmedUnescaped.isEmpty { cleaned = trimmedUnescaped }
+        }
+
+        if (cleaned.hasPrefix("[") && cleaned.hasSuffix("]"))
+            || (cleaned.hasPrefix("{") && cleaned.hasSuffix("}")) {
+            if let data = cleaned.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) {
+                var out: [ParsedCookieItem] = []
+                parseJSON(obj, allowedDomains: allowedDomains, into: &out)
+                if !out.isEmpty { return deduplicate(out) }
+            }
+        }
+
+        let lower = cleaned.lowercased()
+        if lower.hasPrefix("curl ") || lower.hasPrefix("curl\t")
+            || cleaned.contains(" -H ") || cleaned.contains(" --header ")
+            || cleaned.contains(" -b ") || cleaned.contains(" --cookie ") {
+            let curlItems = parseCurl(cleaned, allowedDomains: allowedDomains)
+            if !curlItems.isEmpty { return curlItems }
+        }
+
+        let unwrapped = stripOuterQuotes(cleaned)
+        let lines = unwrapped.components(separatedBy: CharacterSet.newlines)
+        var out: [ParsedCookieItem] = []
+        var fallbackUID = ""
+
+        for rawLine in lines {
+            var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            if line.contains("\t") {
+                if line.lowercased().hasPrefix("#httponly_") {
+                    line = String(line.dropFirst("#httponly_".count))
+                } else if line.hasPrefix("#") {
+                    continue
+                }
+                let cols = line.components(separatedBy: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
+                if cols.count >= 7,
+                   ["true", "false"].contains(cols[1].lowercased()),
+                   ["true", "false"].contains(cols[3].lowercased()) {
+                    appendItem(name: cols[5], value: cols[6], domain: cols[0], allowedDomains: allowedDomains, into: &out)
+                    continue
+                }
+                if cols.count >= 2 {
+                    if cols[0].lowercased() == "name" && cols[1].lowercased() == "value" { continue }
+                    let domCandidate = (cols.count >= 3 && cols[2].contains(".")) ? cols[2] : nil
+                    appendItem(name: cols[0], value: cols[1], domain: domCandidate, allowedDomains: allowedDomains, into: &out)
+                    continue
+                }
+            }
+            if line.hasPrefix("#") || line.hasPrefix("//") { continue }
+            parseHeaderOrCookieLine(line, allowedDomains: allowedDomains, into: &out, fallbackUID: &fallbackUID)
+        }
+
+        if !fallbackUID.isEmpty && !out.contains(where: { ["pdd_user_id", "pdduid"].contains($0.name.lowercased()) }) {
+            out.append(ParsedCookieItem(name: "pdd_user_id", value: fallbackUID, domain: nil))
+        }
+        return deduplicate(out)
+    }
+
+    private static func isLikelyBareToken(_ text: String) -> Bool {
+        guard (20...256).contains(text.count) else { return false }
+        var hasLetter = false
+        var hasDigit = false
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) {
+                hasLetter = true
+            } else if v >= 0x30 && v <= 0x39 {
+                hasDigit = true
+            } else if v == 0x5F || v == 0x2D || v == 0x2E {
+                continue
+            } else {
+                return false
+            }
+        }
+        return (hasLetter && hasDigit) || text.count >= 32
+    }
+
+    static func parsePDD(_ rawText: String) -> [ParsedCookieItem] {
+        let pddDomains = ["yangkeduo.com", "pinduoduo.com"]
+        func canonicalize(_ raw: [ParsedCookieItem]) -> [ParsedCookieItem] {
+            var ordered: [ParsedCookieItem] = []
+            var explicitToken = false
+            for item in raw {
+                let lower = item.name.lowercased()
+                let canonical = knownColonCookieKeys[lower] ?? item.name
+                let normalized = ParsedCookieItem(name: canonical, value: item.value, domain: ".yangkeduo.com")
+                if canonical == "PDDAccessToken" {
+                    let isExplicit = (lower == "pddaccesstoken")
+                    if let idx = ordered.firstIndex(where: { $0.name == "PDDAccessToken" }) {
+                        if isExplicit || !explicitToken {
+                            ordered[idx] = normalized
+                            if isExplicit { explicitToken = true }
+                        }
+                    } else {
+                        ordered.append(normalized)
+                        explicitToken = isExplicit
+                    }
+                } else if let idx = ordered.firstIndex(where: { $0.name.lowercased() == canonical.lowercased() }) {
+                    ordered[idx] = normalized
+                } else {
+                    ordered.append(normalized)
+                }
+            }
+            return ordered
+        }
+
+        let cleaned = sanitize(rawText)
+        guard !cleaned.isEmpty else { return [] }
+
+        var items = canonicalize(parse(cleaned, allowedDomains: pddDomains))
+
+        // 支持 URL 编码后的 Cookie 串（如 PDDAccessToken%3Dxxx%3Bpdd_user_id%3D123）。
+        if !items.contains(where: { $0.name == "PDDAccessToken" }),
+           cleaned.range(of: "%3D", options: .caseInsensitive) != nil,
+           let decoded = cleaned.removingPercentEncoding, decoded != cleaned {
+            let decodedItems = canonicalize(parse(decoded, allowedDomains: pddDomains))
+            if decodedItems.contains(where: { $0.name == "PDDAccessToken" }) {
+                items = decodedItems
+            }
+        }
+
+        // 兜底正则提取（如日志片段、非标准 JS 对象或带前缀文本中的 PDDAccessToken / AccessToken）。
+        if !items.contains(where: { $0.name == "PDDAccessToken" }) {
+            let searchTargets: [String] = {
+                if let decoded = cleaned.removingPercentEncoding, decoded != cleaned {
+                    return [cleaned, decoded]
+                }
+                return [cleaned]
+            }()
+            for target in searchTargets {
+                let ns = target as NSString
+                let range = NSRange(location: 0, length: ns.length)
+                if let match = fallbackTokenRegex.firstMatch(in: target, range: range),
+                   match.range(at: 1).location != NSNotFound {
+                    let token = cleanValue(ns.substring(with: match.range(at: 1)))
+                    if !token.isEmpty {
+                        items.append(ParsedCookieItem(name: "PDDAccessToken", value: token, domain: ".yangkeduo.com"))
+                        if !items.contains(where: { $0.name == "pdd_user_id" }),
+                           let uidMatch = fallbackUIDRegex.firstMatch(in: target, range: range),
+                           uidMatch.range(at: 1).location != NSNotFound {
+                            let uid = cleanValue(ns.substring(with: uidMatch.range(at: 1)))
+                            if !uid.isEmpty {
+                                items.append(ParsedCookieItem(name: "pdd_user_id", value: uid, domain: ".yangkeduo.com"))
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+
+        // 若粘贴的文本本身就是一个纯 PDDAccessToken 值，直接识别。
+        if items.isEmpty {
+            let bare = stripOuterQuotes(cleaned).trimmingCharacters(in: quoteChars).trimmingCharacters(in: .whitespacesAndNewlines)
+            if isLikelyBareToken(bare) {
+                return [ParsedCookieItem(name: "PDDAccessToken", value: bare, domain: ".yangkeduo.com")]
+            }
+        }
+        return items
+    }
+}

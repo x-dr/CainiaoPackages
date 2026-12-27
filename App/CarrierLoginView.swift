@@ -421,6 +421,7 @@ struct PDDLoginView: View {
     @State private var pastedCookie = ""
     @State private var busy = false
     @State private var error: String?
+    @FocusState private var editorFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -431,24 +432,38 @@ struct PDDLoginView: View {
                     Button("打开拼多多网页登录") { showWeb = true }
                 }
                 Section("粘贴 Cookie（不挤掉拼多多 App）") {
-                    Text("若已抓包获取拼多多请求中的 Cookie（需包含 PDDAccessToken），可直接粘贴导入。")
+                    Text("支持抓包请求头 Cookie、AccessToken、Set-Cookie、cURL、JSON（如 Cookie-Editor）、Netscape 或单独的 PDDAccessToken 值。")
                         .font(.caption).foregroundStyle(.secondary)
                     TextEditor(text: $pastedCookie)
                         .font(.caption.monospaced())
-                        .frame(minHeight: 88)
-                    HStack {
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .focused($editorFocused)
+                        .frame(minHeight: 96)
+                    if let error {
+                        Text(error)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                    HStack(spacing: 12) {
                         Button("从剪贴板粘贴") {
-                            if let text = UIPasteboard.general.string {
-                                pastedCookie = text
+                            pasteFromClipboard()
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(busy)
+                        Spacer()
+                        Button {
+                            Task { await importCookie() }
+                        } label: {
+                            if busy {
+                                ProgressView()
+                            } else {
+                                Text("导入 Cookie")
                             }
                         }
-                        Spacer()
-                        Button("导入 Cookie") { Task { await importCookie() } }
-                            .disabled(busy || pastedCookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(busy || pastedCookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                }
-                if let error {
-                    Section { Text(error).foregroundStyle(.red) }
                 }
             }
             .navigationTitle("登录拼多多")
@@ -474,7 +489,19 @@ struct PDDLoginView: View {
         }
     }
 
+    private func pasteFromClipboard() {
+        editorFocused = false
+        let text = UIPasteboard.general.string ?? ""
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            error = "剪贴板为空或未授予粘贴权限，也可直接长按上方输入框手动粘贴。"
+        } else {
+            pastedCookie = text
+            error = nil
+        }
+    }
+
     private func importCookie() async {
+        editorFocused = false
         busy = true
         defer { busy = false }
         do {

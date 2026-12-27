@@ -839,26 +839,102 @@ actor PDDClient {
 
     static func accountIdentity() throws -> String? {
         guard let stored = try CookieJarStore.loadSession(key: "pddCookies"),
-              stored.cookies.contains(where: { $0.name == "PDDAccessToken" && !$0.value.isEmpty }) else { return nil }
+              stored.cookies.contains(where: { $0.name.caseInsensitiveCompare("PDDAccessToken") == .orderedSame && !$0.value.isEmpty }) else { return nil }
         return TokenStore.digest(stored.sessionId)
     }
 
+    private static func normalizeCookies(_ cookies: [StoredCookie]) -> [StoredCookie] {
+        var ordered: [StoredCookie] = []
+        var explicitToken = false
+        for var cookie in cookies {
+            let lower = cookie.name.lowercased()
+            if ["pddaccesstoken", "accesstoken", "access_token", "access-token"].contains(lower) {
+                cookie.name = "PDDAccessToken"
+            } else if ["pdd_user_id", "pdduid", "pdduserid", "pdd-user-id"].contains(lower) {
+                cookie.name = "pdd_user_id"
+            }
+            if cookie.name == "PDDAccessToken" {
+                let isExplicit = (lower == "pddaccesstoken")
+                if let idx = ordered.firstIndex(where: { $0.name == "PDDAccessToken" }) {
+                    let existingOnYkd = CookieJarStore.host("mobile.yangkeduo.com", matchesDomain: ordered[idx].domain)
+                    let incomingOnYkd = CookieJarStore.host("mobile.yangkeduo.com", matchesDomain: cookie.domain)
+                    if (isExplicit && !explicitToken) || (isExplicit == explicitToken && (incomingOnYkd || !existingOnYkd)) {
+                        ordered[idx] = cookie
+                        if isExplicit { explicitToken = true }
+                    }
+                } else {
+                    ordered.append(cookie)
+                    explicitToken = isExplicit
+                }
+            } else if let idx = ordered.firstIndex(where: { $0.name == cookie.name && CookieJarStore.normalizedDomain($0.domain) == CookieJarStore.normalizedDomain(cookie.domain) }) {
+                ordered[idx] = cookie
+            } else {
+                ordered.append(cookie)
+            }
+        }
+        return ordered
+    }
+
+    private static func cookieValue(_ cookies: [StoredCookie], name: String) -> String {
+        if let exact = cookies.first(where: { $0.name == name && !$0.value.isEmpty })?.value {
+            return exact
+        }
+        return cookies.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame && !$0.value.isEmpty })?.value ?? ""
+    }
+
+    /// 优先发送 yangkeduo.com 域 Cookie，缺失字段兼容补发 pinduoduo.com 域 Cookie，避免跨子域漏带登录态。
+    private static func pddCookieHeader(_ cookies: [StoredCookie]) -> String {
+        let now = Date()
+        var chosen: [String: String] = [:]
+        var order: [String] = []
+        func collect(forHost host: String, overwrite: Bool) {
+            for cookie in cookies {
+                guard !cookie.name.isEmpty, !cookie.value.isEmpty, cookie.value != "EXPIRED" else { continue }
+                if let exp = cookie.expiresAt, exp <= now { continue }
+                guard CookieJarStore.host(host, matchesDomain: cookie.domain) else { continue }
+                if chosen[cookie.name] == nil {
+                    order.append(cookie.name)
+                    chosen[cookie.name] = cookie.value
+                } else if overwrite {
+                    chosen[cookie.name] = cookie.value
+                }
+            }
+        }
+        collect(forHost: "mobile.yangkeduo.com", overwrite: true)
+        collect(forHost: "api.pinduoduo.com", overwrite: false)
+        return order.compactMap { name in chosen[name].map { "\(name)=\($0)" } }.joined(separator: "; ")
+    }
+
     func saveLogin(cookies rawCookies: [StoredCookie]) throws {
-        let filtered = CookieJarStore.filter(rawCookies, allowedDomains: allowedDomains)
-        guard filtered.contains(where: { $0.name == "PDDAccessToken" && !$0.value.isEmpty }) else {
+        let filtered = Self.normalizeCookies(CookieJarStore.filter(rawCookies, allowedDomains: allowedDomains))
+        let token = Self.cookieValue(filtered, name: "PDDAccessToken")
+        guard !token.isEmpty else {
             throw CarrierError.api("未检测到拼多多登录态（缺少 PDDAccessToken），请确认登录后看到订单页再点完成")
         }
-        let anchor = filtered.first(where: { $0.name == "pdd_user_id" && !$0.value.isEmpty })?.value
-            ?? filtered.first(where: { $0.name == "PDDAccessToken" })?.value
-            ?? UUID().uuidString
+        let uid = Self.cookieValue(filtered, name: "pdd_user_id")
+        let anchor = uid.isEmpty ? token : uid
         try CookieJarStore.saveSession(StoredCookieSession(sessionId: "pdd:" + anchor, cookies: filtered), key: key)
         SessionLedger.reset("pdd")
         traceCache.clear()
     }
 
     func savePastedCookie(_ text: String) throws {
-        let parsed = CookieJarStore.parsePastedCookies(text, domain: ".yangkeduo.com")
-        try saveLogin(cookies: parsed)
+        let parsed = PastedCookieParser.parsePDD(text)
+        guard parsed.contains(where: { $0.name == "PDDAccessToken" && !$0.value.isEmpty }) else {
+            let foundNames = parsed.map(\.name).prefix(6)
+            if !foundNames.isEmpty {
+                throw CarrierError.api(
+                    "未检测到 PDDAccessToken（已识别字段：\(foundNames.joined(separator: "、"))）。注意：PDDAccessToken 为 HttpOnly Cookie，浏览器控制台 document.cookie 不包含它，请从抓包工具请求头（Cookie / AccessToken）或浏览器开发者工具 Network/Application 中复制。"
+                )
+            }
+            throw CarrierError.api(
+                "未能识别有效的拼多多 Cookie（缺少 PDDAccessToken）。支持粘贴请求头 Cookie、AccessToken、Set-Cookie、cURL、JSON（Cookie-Editor 等）、Netscape 或单独的 PDDAccessToken 值。"
+            )
+        }
+        let cookies = parsed.map {
+            StoredCookie(name: $0.name, value: $0.value, domain: ".yangkeduo.com", path: "/", isSecure: true, isHTTPOnly: true)
+        }
+        try saveLogin(cookies: cookies)
     }
 
     func logout() throws {
@@ -869,7 +945,7 @@ actor PDDClient {
 
     private func loadActiveSession() throws -> (cookies: [StoredCookie], identity: String) {
         guard let stored = try CookieJarStore.loadSession(key: key),
-              stored.cookies.contains(where: { $0.name == "PDDAccessToken" && !$0.value.isEmpty }) else {
+              !Self.cookieValue(stored.cookies, name: "PDDAccessToken").isEmpty else {
             throw CarrierError.notLoggedIn("拼多多")
         }
         let identity = TokenStore.digest(stored.sessionId)
@@ -885,13 +961,13 @@ actor PDDClient {
         req.httpMethod = "GET"
         req.setValue(mobileSafariUA, forHTTPHeaderField: "User-Agent")
         req.setValue("\(base)/", forHTTPHeaderField: "Referer")
-        req.setValue(CookieJarStore.cookieHeader(forHost: "mobile.yangkeduo.com", cookies: cookies), forHTTPHeaderField: "Cookie")
+        req.setValue(Self.pddCookieHeader(cookies), forHTTPHeaderField: "Cookie")
         try Task.checkCancellation()
         let (data, resp) = try await readTransport(req, session: session, retry: true)
         try Task.checkCancellation()
         if let http = resp as? HTTPURLResponse {
             if CarrierSessionStatus.pddExpired(httpStatus: http.statusCode, code: "", authenticated: true)
-                || (http.url?.path.contains("/login") == true) {
+                || (http.url?.path.lowercased().contains("/login") == true) {
                 if (try? Self.accountIdentity()) == identity {
                     SessionLedger.record("pdd", identity: identity, state: .expired)
                 }
@@ -911,11 +987,12 @@ actor PDDClient {
     }
 
     private func callProxyAPI(_ path: String, body: [String: Any], cookies: [StoredCookie],
-                              identity: String, retry: Bool) async throws -> [String: Any]? {
-        let uid = cookies.first(where: { $0.name == "pdd_user_id" })?.value ?? "0"
-        let token = cookies.first(where: { $0.name == "PDDAccessToken" })?.value ?? ""
+                              identity: String, retry: Bool) async throws -> (json: [String: Any]?, errorDetail: String?) {
+        let uidRaw = Self.cookieValue(cookies, name: "pdd_user_id")
+        let uid = uidRaw.isEmpty ? "0" : uidRaw
+        let token = Self.cookieValue(cookies, name: "PDDAccessToken")
         guard let url = URL(string: "\(base)/proxy/api/api/\(path)?pdduid=\(StrictPercentEncoding.encode(uid))") else {
-            return nil
+            return (nil, nil)
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -924,12 +1001,12 @@ actor PDDClient {
         req.setValue("\(base)/orders.html", forHTTPHeaderField: "Referer")
         req.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
         req.setValue(token, forHTTPHeaderField: "AccessToken")
-        req.setValue(CookieJarStore.cookieHeader(forHost: "mobile.yangkeduo.com", cookies: cookies), forHTTPHeaderField: "Cookie")
+        req.setValue(Self.pddCookieHeader(cookies), forHTTPHeaderField: "Cookie")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         try Task.checkCancellation()
         let (data, resp) = try await readTransport(req, session: session, retry: retry)
         try Task.checkCancellation()
-        guard let http = resp as? HTTPURLResponse else { return nil }
+        guard let http = resp as? HTTPURLResponse else { return (nil, nil) }
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         let code = json.map { CarrierJSON.str($0, "error_code", "errorCode") } ?? ""
         if CarrierSessionStatus.pddExpired(httpStatus: http.statusCode, code: code, authenticated: true) {
@@ -938,8 +1015,17 @@ actor PDDClient {
             }
             throw CarrierError.sessionExpired("拼多多")
         }
-        guard let json, code.isEmpty else { return nil }
-        return json
+        guard let json, code.isEmpty || code == "0" else {
+            let msg = json.map { CarrierJSON.str($0, "error_msg", "errorMsg", "message", "msg") } ?? ""
+            let detail: String
+            if !code.isEmpty || !msg.isEmpty {
+                detail = [code.isEmpty ? "" : "错误码 \(code)", msg].filter { !$0.isEmpty }.joined(separator: " ")
+            } else {
+                detail = "HTTP \(http.statusCode)"
+            }
+            return (nil, detail)
+        }
+        return (json, nil)
     }
 
     func parcels() async throws -> [ParcelItem] {
@@ -948,6 +1034,7 @@ actor PDDClient {
         var seen = Set<String>()
         var offset = ""
         var gotOrdersResponse = false
+        var lastErrorDetail = ""
 
         for page in 1...3 {
             try Task.checkCancellation()
@@ -963,8 +1050,10 @@ actor PDDClient {
                     "origin_host_name": "mobile.yangkeduo.com", "scene": "order_list_h5"
                 ]
                 if !offset.isEmpty { body["offset"] = offset }
-                json = try await callProxyAPI("aristotle/order_list_v4", body: body,
-                                              cookies: cookies, identity: identity, retry: true)
+                let proxy = try await callProxyAPI("aristotle/order_list_v4", body: body,
+                                                   cookies: cookies, identity: identity, retry: true)
+                json = proxy.json
+                if let err = proxy.errorDetail, !err.isEmpty { lastErrorDetail = err }
             }
             guard let json else { break }
             gotOrdersResponse = true
@@ -993,14 +1082,19 @@ actor PDDClient {
            CarrierJSON.holder(pageJson, key: "combine_list") != nil {
             gotStationsResponse = true
             stations = PDDParcelParser.parseStations(from: pageJson)
-        } else if let apiJson = try? await callProxyAPI("express_trackbox/station/package", body: [:],
+        } else if let apiResp = try? await callProxyAPI("express_trackbox/station/package", body: [:],
                                                         cookies: cookies, identity: identity, retry: false) {
-            gotStationsResponse = true
-            stations = PDDParcelParser.parseStations(from: apiJson)
+            if let apiJson = apiResp.json {
+                gotStationsResponse = true
+                stations = PDDParcelParser.parseStations(from: apiJson)
+            } else if lastErrorDetail.isEmpty, let err = apiResp.errorDetail {
+                lastErrorDetail = err
+            }
         }
 
         guard gotOrdersResponse || gotStationsResponse else {
-            throw CarrierError.api("拼多多未返回订单或驿站数据，可能触发安全验证或登录已失效")
+            let suffix = lastErrorDetail.isEmpty ? "" : "（\(lastErrorDetail)）"
+            throw CarrierError.api("拼多多未返回订单或驿站数据，可能触发安全验证或登录已失效\(suffix)")
         }
 
         // 活跃订单补查运单号和最新物流（最多 5 单，间隔 500ms）。

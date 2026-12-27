@@ -183,25 +183,11 @@ enum CookieJarStore {
         try TokenStore.save(raw, key: key)
     }
 
-    static func parsePastedCookies(_ text: String, domain: String) -> [StoredCookie] {
-        text.components(separatedBy: CharacterSet(charactersIn: ";\n\r"))
-            .map { part -> String in
-                var trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.lowercased().hasPrefix("cookie:") {
-                    trimmed = String(trimmed.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-                return trimmed
-            }
-            .compactMap { item -> StoredCookie? in
-                guard let eq = item.firstIndex(of: "=") else { return nil }
-                let name = String(item[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let value = String(item[item.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !name.isEmpty, !value.isEmpty,
-                      name.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == "." }) else {
-                    return nil
-                }
-                return StoredCookie(name: name, value: value, domain: domain, path: "/", isSecure: true, isHTTPOnly: true)
-            }
+    static func parsePastedCookies(_ text: String, domain: String, allowedDomains: [String] = []) -> [StoredCookie] {
+        PastedCookieParser.parse(text, allowedDomains: allowedDomains).map { item in
+            let resolvedDomain = (item.domain?.isEmpty == false) ? item.domain! : domain
+            return StoredCookie(name: item.name, value: item.value, domain: resolvedDomain, path: "/", isSecure: true, isHTTPOnly: true)
+        }
     }
 }
 

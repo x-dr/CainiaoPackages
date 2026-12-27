@@ -482,7 +482,88 @@ let pddStations = PDDParcelParser.parseStations(from: [
     ]]
 ])
 precondition(pddStations.count == 1 && pddStations[0].pickupCode == "4-3-21" && pddStations[0].station == "多多测试驿站")
-print("PDD parser regression checks passed")
+
+// PDD pasted cookie multi-format regression checks (synthetic tokens only).
+func pddToken(_ items: [ParsedCookieItem]) -> String {
+    items.first(where: { $0.name == "PDDAccessToken" })?.value ?? ""
+}
+func pddUID(_ items: [ParsedCookieItem]) -> String {
+    items.first(where: { $0.name == "pdd_user_id" })?.value ?? ""
+}
+let pddStd = PastedCookieParser.parsePDD("Cookie: api_uid=CiU001==; PDDAccessToken=TESTTOKEN1234567890ABCDEF; pdd_user_id=9001001")
+precondition(pddToken(pddStd) == "TESTTOKEN1234567890ABCDEF" && pddUID(pddStd) == "9001001")
+precondition(pddStd.first(where: { $0.name == "api_uid" })?.value == "CiU001==")
+
+let pddJSONArray = PastedCookieParser.parsePDD(#"""
+[
+  {"domain": ".yangkeduo.com", "name": "PDDAccessToken", "value": "JSONTOKEN1234567890ABCDEF", "httpOnly": true},
+  {"domain": ".pinduoduo.com", "name": "pdd_user_id", "value": "9001002"},
+  {"domain": ".other-site.example", "name": "unrelated", "value": "skipme"}
+]
+"""#)
+precondition(pddToken(pddJSONArray) == "JSONTOKEN1234567890ABCDEF" && pddUID(pddJSONArray) == "9001002")
+precondition(!pddJSONArray.contains(where: { $0.name == "unrelated" }))
+
+let pddJSONHeaders = PastedCookieParser.parsePDD(#"""
+{"Host": "mobile.yangkeduo.com", "AccessToken": "HDRTOKEN1234567890ABCDEF", "Cookie": "api_uid=CiU002==; pdd_user_id=9001003"}
+"""#)
+precondition(pddToken(pddJSONHeaders) == "HDRTOKEN1234567890ABCDEF" && pddUID(pddJSONHeaders) == "9001003")
+precondition(!pddJSONHeaders.contains(where: { $0.name.lowercased() == "host" }))
+
+let pddSetCookie = PastedCookieParser.parsePDD("""
+Set-Cookie: PDDAccessToken=SETTOKEN1234567890ABCDEF; Domain=.yangkeduo.com; Path=/; HttpOnly; Secure
+Set-Cookie: pdd_user_id=9001004; Domain=.yangkeduo.com; Path=/
+""")
+precondition(pddToken(pddSetCookie) == "SETTOKEN1234567890ABCDEF" && pddUID(pddSetCookie) == "9001004")
+precondition(!pddSetCookie.contains(where: { ["domain", "path"].contains($0.name.lowercased()) }))
+
+let pddCurl = PastedCookieParser.parsePDD("""
+curl 'https://mobile.yangkeduo.com/proxy/api/api/aristotle/order_list_v4?pdduid=9001005' \\
+  -H 'AccessToken: CURLTOKEN1234567890ABCDEF' \\
+  -b 'api_uid=CiU005=='
+""")
+precondition(pddToken(pddCurl) == "CURLTOKEN1234567890ABCDEF" && pddUID(pddCurl) == "9001005")
+precondition(pddCurl.first(where: { $0.name == "api_uid" })?.value == "CiU005==")
+
+let pddRawHTTP = PastedCookieParser.parsePDD("""
+POST /proxy/api/api/aristotle/order_list_v4?pdduid=9001006 HTTP/2
+:authority: mobile.yangkeduo.com
+:path: /proxy/api/api/aristotle/order_list_v4?pdduid=9001006&ignored=1;fake=2
+content-type: application/json;charset=UTF-8
+accesstoken: HTTPTOKEN1234567890ABCDEF
+cookie: api_uid=CiU006==
+""")
+precondition(pddToken(pddRawHTTP) == "HTTPTOKEN1234567890ABCDEF" && pddUID(pddRawHTTP) == "9001006")
+precondition(!pddRawHTTP.contains(where: { ["charset", "fake", "ignored"].contains($0.name.lowercased()) }))
+
+let pddNetscape = PastedCookieParser.parsePDD("""
+# Netscape HTTP Cookie File
+#HttpOnly_.yangkeduo.com\tTRUE\t/\tTRUE\t1893456000\tPDDAccessToken\tNETSCAPETOKEN1234567890AB
+.yangkeduo.com\tTRUE\t/\tFALSE\t1893456000\tpdd_user_id\t9001007
+""")
+precondition(pddToken(pddNetscape) == "NETSCAPETOKEN1234567890AB" && pddUID(pddNetscape) == "9001007")
+
+let pddDevToolsTSV = PastedCookieParser.parsePDD("PDDAccessToken\tTSVTOKEN1234567890ABCDEF\t.yangkeduo.com\t/\t2028-01-01\t24\t✓")
+precondition(pddToken(pddDevToolsTSV) == "TSVTOKEN1234567890ABCDEF")
+
+let pddQuoted = PastedCookieParser.parsePDD("\"cookie\": \"pddaccesstoken=QUOTEDTOKEN1234567890ABC; pdduid=9001008\",")
+precondition(pddToken(pddQuoted) == "QUOTEDTOKEN1234567890ABC" && pddUID(pddQuoted) == "9001008")
+
+let pddEncoded = PastedCookieParser.parsePDD("PDDAccessToken%3DENCTOKEN1234567890ABCDEF%3B%20pdd_user_id%3D9001009")
+precondition(pddToken(pddEncoded) == "ENCTOKEN1234567890ABCDEF" && pddUID(pddEncoded) == "9001009")
+
+let pddBare = PastedCookieParser.parsePDD("BARETOKEN1234567890ABCDEF123456")
+precondition(pddToken(pddBare) == "BARETOKEN1234567890ABCDEF123456")
+
+let pddDocCookie = PastedCookieParser.parsePDD("api_uid=CiU010==; _nano_fp=Xpxxx; pdd_user_id=9001010")
+precondition(pddToken(pddDocCookie).isEmpty && pddUID(pddDocCookie) == "9001010")
+
+let pddExpiredOnly = PastedCookieParser.parsePDD("PDDAccessToken=EXPIRED; pdd_user_id=9001011")
+precondition(pddToken(pddExpiredOnly).isEmpty && pddUID(pddExpiredOnly) == "9001011")
+
+precondition(PastedCookieParser.parsePDD("https://mobile.yangkeduo.com/orders.html").isEmpty)
+precondition(PastedCookieParser.parsePDD("not a valid cookie").isEmpty)
+print("PDD parser & cookie import regression checks passed")
 
 
 // Xiaomi & Huawei store parser regression checks.
