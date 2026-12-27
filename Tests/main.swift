@@ -19,7 +19,16 @@ let cases: [(String, String, Bool)] = [
     ("", "SIGNED", true),
     ("", "SIGN", true),
     ("", "DELIVERED", true),
-    ("", "SIGNING", false)
+    ("", "SIGNING", false),
+    ("完成", "TRANSPORT", true),
+    ("已完成", "", true),
+    ("订单完成", "", true),
+    ("配送完成", "", true),
+    ("未完成", "SIGNED", false),
+    ("待完成", "", false),
+    ("部分完成", "", false),
+    ("揽收完成", "", false),
+    ("待收货", "", false)
 ]
 for (status, code, expected) in cases {
     precondition(parcel(status, code: code).isSigned == expected,
@@ -422,6 +431,30 @@ let jdTrackParsed = JDParcelParser.parseOrderTrack(from: [
     ]
 ])
 precondition(jdTrackParsed.mailNo == "JDVA00000001" && jdTrackParsed.pickupCode == "9988" && jdTrackParsed.nodes.count == 1)
+
+// JD completed status ("完成"), deep floor JSON / stringified JSON / multi-floor track parsing, and cross-linking.
+let jdCompletedOrder = JDParcelParser.parseOrder([
+    "orderId": "3718477001335595", "orderStatusShow": "完成", "shopName": "测试京东自营店",
+    "dataSubmit": "2026-12-20 21:25:02",
+    "wareInfoList": [["wname": "测试数据线", "imageurl": "//img.jd.com/cable.jpg"]]
+])!
+precondition(jdCompletedOrder.isSigned && jdCompletedOrder.statusCode == "SIGNED" && jdCompletedOrder.signedDate == "2026-12-20 21:25:02")
+precondition(!JDParcelParser.isOrderCompleted("未完成") && !JDParcelParser.isOrderCompleted("待收货") && JDParcelParser.isOrderCompleted("完成"))
+let jdVirtualOrder = JDParcelParser.parseOrder([
+    "orderId": "352459831699", "orderStatusShow": "完成", "shopName": "保障服务"
+])!
+precondition(jdVirtualOrder.isSigned && JDParcelParser.isLikelyVirtualOrder(jdVirtualOrder))
+let jdDeepTrack = JDParcelParser.parseOrderTrack(from: [
+    "code": "0",
+    "body": #"{"result":{"floors":[{"bId":"empty","data":{"orderMessageList":[],"carrierInfos":[]}},{"bId":"addrOnly","data":{"orderMessageList":[{"message":"收货地址：测试路1号","crateTime":"2026-12-20 08:00:00"}]}},{"bId":"track","data":{"orderTrack":{"packageList":[{"carrierInfos":[{"waybillNumber":"JDVA00009999-1-1-","carrierName":""}],"orderMessageList":[{"message":"已下单","crateTime":"2026-12-20 21:26:00"},{"message":"您的订单已签收","crateTime":"2026-12-21 15:10:00"}]}]}}}]}}"#
+], excludingOrderId: "3718477001335595")
+precondition(jdDeepTrack.mailNo == "JDVA00009999" && jdDeepTrack.company == "京东快递")
+precondition(jdDeepTrack.nodes.count == 2 && jdDeepTrack.nodes[0].text == "您的订单已签收")
+let jdLinked = JDParcelParser.linkExpressAndMallOrders(
+    expressPairs: [(parcel: jdExpress, raw: ["baseOrderInfo": ["customOrderNo": "JDVA00000001", "busiOrderNo": "3718477001335595"]])],
+    mallPairs: [(parcel: jdCompletedOrder, raw: ["orderId": "3718477001335595"])]
+)
+precondition(jdLinked.count == 1 && jdLinked[0].mailNo == "JDVA00000001")
 print("JD parser regression checks passed")
 
 

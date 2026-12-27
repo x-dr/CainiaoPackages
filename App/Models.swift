@@ -72,13 +72,18 @@ struct ParcelItem: Identifiable, Codable, Hashable {
     var isSigned: Bool {
         let code = statusCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let description = status.trimmingCharacters(in: .whitespacesAndNewlines)
-        // 未签收、拒收、签收失败等描述不能按“包含签收”直接归类。
+        // 未签收、拒收、签收失败、未完成等描述不能按“包含签收/完成”直接归类。
         let negative = ["未签收", "待签收", "拒签", "拒收", "拒绝签收", "签收失败",
-                        "签收异常", "签收中", "未妥投", "未取件", "待取件", "待确认签收"]
+                        "签收异常", "签收中", "未妥投", "未送达", "未取件", "待取件",
+                        "待确认签收", "未完成", "待完成", "部分完成", "待收货", "等待收货"]
         if negative.contains(where: { description.contains($0) }) { return false }
         if ["SIGN", "SIGNED", "DELIVERED", "FINISH", "FINISHED", "DONE", "RECEIVED"]
             .contains(code) { return true }
-        return description == "签收" || description.contains("已签收")
+        return description == "签收" || description == "完成" || description == "已完成"
+            || description == "订单完成" || description == "交易完成"
+            || description == "服务完成" || description == "配送完成"
+            || description == "送达" || description == "已送达" || description == "已收货"
+            || description.contains("已签收")
             || description.contains("本人签收") || description.contains("代签收")
             || description.contains("签收成功") || description.contains("已取件")
             || description.contains("妥投")
@@ -122,7 +127,7 @@ enum ManualStore {
     }
 }
 
-struct TraceNode: Identifiable, Hashable {
+struct TraceNode: Identifiable, Hashable, Sendable {
     var time: String
     var text: String
     var id: String { time + text }

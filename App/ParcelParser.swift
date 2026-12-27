@@ -207,20 +207,74 @@ enum CarrierJSON {
         return ""
     }
 
-    /// 在嵌套 JSON 对象中查找第一个包含指定键的字典（与 MaYIHEI/patch holder 等价）。
-    static func holder(_ value: Any?, key: String, depth: Int = 6) -> [String: Any]? {
-        guard depth > 0, let value else { return nil }
-        if let dict = value as? [String: Any] {
-            if let v = dict[key], !(v is NSNull) { return dict }
-            for child in dict.values {
-                if let found = holder(child, key: key, depth: depth - 1) { return found }
+    private static func isNonEmptyValue(_ value: Any) -> Bool {
+        if value is NSNull { return false }
+        if let s = value as? String {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !trimmed.isEmpty && trimmed.lowercased() != "null" && trimmed != "[]" && trimmed != "{}"
+        }
+        if let arr = value as? [Any] { return !arr.isEmpty }
+        if let dict = value as? [String: Any] { return !dict.isEmpty }
+        return true
+    }
+
+    private static func unwrapJSONContainer(_ value: Any) -> Any {
+        guard let s = value as? String else { return value }
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (trimmed.hasPrefix("{") && trimmed.hasSuffix("}"))
+            || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")),
+              let data = trimmed.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) else {
+            return value
+        }
+        return obj
+    }
+
+    /// 在嵌套 JSON 对象中查找包含指定键的字典（优先返回非空值，支持深层楼层与内嵌 JSON 字符串）。
+    static func holder(_ value: Any?, key: String, depth: Int = 16) -> [String: Any]? {
+        var fallback: [String: Any]? = nil
+        func search(_ current: Any?, remaining: Int) -> [String: Any]? {
+            guard remaining > 0, let current else { return nil }
+            let node = unwrapJSONContainer(current)
+            if let dict = node as? [String: Any] {
+                if let v = dict[key], !(v is NSNull) {
+                    if isNonEmptyValue(v) { return dict }
+                    if fallback == nil { fallback = dict }
+                }
+                for k in dict.keys.sorted() {
+                    if let found = search(dict[k], remaining: remaining - 1) { return found }
+                }
+            } else if let array = node as? [Any] {
+                for child in array {
+                    if let found = search(child, remaining: remaining - 1) { return found }
+                }
             }
-        } else if let array = value as? [Any] {
-            for child in array {
-                if let found = holder(child, key: key, depth: depth - 1) { return found }
+            return nil
+        }
+        return search(value, remaining: depth) ?? fallback
+    }
+
+    /// 在嵌套 JSON 对象中收集所有包含指定非空键的字典（用于多楼层/多包裹物流响应）。
+    static func allHolders(_ value: Any?, key: String, depth: Int = 16) -> [[String: Any]] {
+        var results: [[String: Any]] = []
+        func walk(_ current: Any?, remaining: Int) {
+            guard remaining > 0, let current else { return }
+            let node = unwrapJSONContainer(current)
+            if let dict = node as? [String: Any] {
+                if let v = dict[key], !(v is NSNull) {
+                    results.append(dict)
+                }
+                for k in dict.keys.sorted() {
+                    walk(dict[k], remaining: remaining - 1)
+                }
+            } else if let array = node as? [Any] {
+                for child in array {
+                    walk(child, remaining: remaining - 1)
+                }
             }
         }
-        return nil
+        walk(value, remaining: depth)
+        return results
     }
 
     static func items(from json: [String: Any]) -> [[String: Any]] {
@@ -834,11 +888,48 @@ enum JDParcelParser {
         "9": ("待自提", "ARRIVED")
     ]
     private static let skipOrderWords = ["取消", "关闭", "退款", "售后", "待付款", "等待付款", "未支付", "待分享", "待成团", "拼团中", "待使用"]
-    private static let doneOrderWords = ["已完成", "订单完成", "交易完成", "服务完成", "签收", "已取", "交易成功", "待评价", "已评价", "已收货"]
+    private static let negativeOrderWords = [
+        "未完成", "待完成", "部分完成", "未签收", "待签收", "拒签", "拒收", "拒绝签收",
+        "签收失败", "签收异常", "签收中", "未妥投", "未送达", "未取", "待取", "待自提",
+        "待收货", "等待收货", "待发货", "待出库"
+    ]
+    private static let doneOrderWords = [
+        "已完成", "订单完成", "交易完成", "服务完成", "配送完成", "签收", "已取",
+        "交易成功", "待评价", "已评价", "已收货", "已送达", "妥投"
+    ]
     private static let waybillRegex = try! NSRegularExpression(pattern: #"^[A-Za-z0-9]{8,30}$"#)
 
     private static func isWaybill(_ s: String) -> Bool {
         !s.isEmpty && waybillRegex.firstMatch(in: s, range: NSRange(location: 0, length: (s as NSString).length)) != nil
+    }
+
+    static func normalizeWaybill(_ raw: String, excludingOrderId: String = "") -> String {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !value.isEmpty else { return "" }
+        // 京东多件子母单常带 "-1-1-" 后缀，截断为标准主运单号以便合并与查轨迹。
+        if value.hasPrefix("JD"), let dash = value.firstIndex(of: "-") {
+            value = String(value[..<dash])
+        }
+        guard isWaybill(value) else { return "" }
+        let excluded = excludingOrderId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if !excluded.isEmpty && value == excluded { return "" }
+        return value
+    }
+
+    static func isOrderCompleted(_ rawStatus: String) -> Bool {
+        let status = rawStatus.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !status.isEmpty else { return false }
+        if negativeOrderWords.contains(where: { status.contains($0) }) { return false }
+        return status == "完成" || status == "送达"
+            || doneOrderWords.contains(where: { status.contains($0) })
+    }
+
+    static func isLikelyVirtualOrder(_ parcel: ParcelItem) -> Bool {
+        let shop = (parcel.shopName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if ["保障服务", "京东服务", "充值中心", "虚拟商品"].contains(where: { shop.contains($0) }) {
+            return true
+        }
+        return parcel.goodsNum == 0 && (parcel.title.isEmpty || parcel.title == "京东订单")
     }
 
     static func parseExpress(_ item: [String: Any]) -> ParcelItem? {
@@ -865,6 +956,10 @@ enum JDParcelParser {
             ? ShanghaiTimestamp.parseEpochOrString(CarrierJSON.str(ship, "planDeliveryTime", "originalPromiseTime"))
             : ""
         let endTime = ShanghaiTimestamp.parseEpochOrString(CarrierJSON.str(cus, "deliveryEndTime"))
+        let fallbackTime = ShanghaiTimestamp.parseEpochOrString(
+            CarrierJSON.str(cus, "lastOperateTime", "operateTime", "updateTime", "createTime")
+        )
+        let createdTime = ShanghaiTimestamp.parseEpochOrString(CarrierJSON.str(cus, "createTime", "orderCreateTime"))
         // receiveCode 是收件人取件码；pickupCode 是寄件用的，不能混用。
         let pickup = arrived ? CarrierJSON.cleanPickupCode(
             CarrierJSON.str(ship, "receiveCode").isEmpty ? CarrierJSON.str(shipExt, "waitSelfMessage") : CarrierJSON.str(ship, "receiveCode")
@@ -879,8 +974,8 @@ enum JDParcelParser {
             pickupCode: pickup,
             statusCode: mapped.code,
             imageURL: pic,
-            time: signed ? endTime : "",
-            signedDate: signed ? endTime : "",
+            time: signed ? (endTime.isEmpty ? fallbackTime : endTime) : fallbackTime,
+            signedDate: signed ? (endTime.isEmpty ? fallbackTime : endTime) : "",
             logoURL: logoURL,
             sourceDesc: "京东",
             eta: eta,
@@ -893,6 +988,7 @@ enum JDParcelParser {
         parcel.sourceIcon = "RECEIVE"
         parcel.isSentParcel = false
         parcel.orderId = "jd:" + mailNo
+        if !createdTime.isEmpty { parcel.orderCreatedAt = createdTime }
         let addr = CarrierJSON.str(CarrierJSON.dict(endStation["addressInfo"]), "address")
         if !addr.isEmpty { parcel.stationAddress = addr }
         let staffName = CarrierJSON.str(staff, "staffName")
@@ -962,14 +1058,23 @@ enum JDParcelParser {
         let combinedText = [latest, prompt].filter { !$0.isEmpty }.joined(separator: " ")
         let candidateNo = [
             bill,
-            CarrierJSON.str(progress, "waybillNo", "waybillCode", "mailNo", "trackingNo"),
-            CarrierJSON.str(item, "waybillNo", "waybillCode", "mailNo", "trackingNo")
-        ].first { isWaybill($0) && $0 != id }?.uppercased() ?? ""
-        let signed = doneOrderWords.contains(where: { status.contains($0) })
+            CarrierJSON.str(waybillFloor, "waybillCode", "waybillNumber", "mailNo", "trackingNo"),
+            CarrierJSON.str(progress, "waybillNo", "waybillCode", "waybillNumber", "mailNo", "trackingNo"),
+            CarrierJSON.str(orderMsg, "waybillNo", "waybillCode", "waybillNumber", "mailNo", "trackingNo"),
+            CarrierJSON.str(item, "waybillNo", "waybillCode", "waybillNumber", "mailNo", "trackingNo")
+        ].compactMap { raw -> String? in
+            let normalized = normalizeWaybill(raw, excludingOrderId: id)
+            return normalized.isEmpty ? nil : normalized
+        }.first ?? ""
+        let signed = isOrderCompleted(status)
         let arrived = !signed && PickupTextExtractor.isWaitingAtStation(status + " " + combinedText)
-        let statusCode = signed ? "SIGNED" : (arrived ? "ARRIVED" : (status.contains("派送") ? "DELIVERING" : "TRANSPORT"))
+        let waitSend = !signed && !arrived && (
+            status.contains("待发货") || status.contains("等待出库")
+            || status.contains("正在出库") || status.contains("待出库") || status.contains("待揽")
+        )
+        let statusCode = signed ? "SIGNED" : (arrived ? "ARRIVED" : (status.contains("派送") ? "DELIVERING" : (waitSend ? "WAIT_SEND" : "TRANSPORT")))
         let firstGoods = goods.first ?? [:]
-        let rawTitle = CarrierJSON.str(firstGoods, "wname", "wareName")
+        let rawTitle = CarrierJSON.str(firstGoods, "wname", "wareName", "skuName", "goodsName", "title", "name")
         let baseTitle = rawTitle.isEmpty ? (bill.isEmpty ? "京东订单" : "尾号 " + String(bill.suffix(4))) : rawTitle
         let title = goods.count > 1 ? "\(baseTitle) 等 \(goods.count) 件" : baseTitle
         let pic = ParcelParser.imageURL(CarrierJSON.str(firstGoods, "imageurl", "imageUrl"))
@@ -1009,23 +1114,87 @@ enum JDParcelParser {
         return parcel
     }
 
-    static func parseOrderTrack(from json: [String: Any])
-        -> (mailNo: String, company: String, pickupCode: String, station: String, eta: String, nodes: [TraceNode]) {
-        let messageHolder = CarrierJSON.holder(json, key: "orderMessageList")
-        let list = CarrierJSON.list(messageHolder?["orderMessageList"])
-        let nodes = list.compactMap { item -> TraceNode? in
-            let text = CarrierJSON.str(item, "message", "trackNodeState")
-            guard !text.isEmpty, !text.hasPrefix("收货地址："), !text.hasPrefix("收货地址:") else { return nil }
-            let t = ShanghaiTimestamp.normalize(CarrierJSON.str(item, "crateTime"))
-            return TraceNode(time: t, text: text)
+    private static func extractTrackNodes(from rawList: [[String: Any]]) -> [TraceNode] {
+        var flat: [TraceNode] = []
+        func appendItem(_ item: [String: Any]) {
+            var expanded = false
+            for subKey in ["orderMessageList", "subMessageList", "messageList", "traceList", "detailList", "childList", "list"] {
+                let nested = CarrierJSON.list(item[subKey])
+                if !nested.isEmpty {
+                    expanded = true
+                    for child in nested { appendItem(child) }
+                }
+            }
+            if expanded { return }
+            let rawText = CarrierJSON.str(item, "message", "content", "opeRemark", "desc", "description", "trackNodeState", "opeTitle")
+            let text = PickupTextExtractor.stripHTML(rawText)
+            guard !text.isEmpty, !text.hasPrefix("收货地址："), !text.hasPrefix("收货地址:") else { return }
+            let rawTime = CarrierJSON.str(item, "crateTime", "createTime", "opeTime", "operateTime", "msgTime", "time")
+            let normalized = ShanghaiTimestamp.normalize(rawTime)
+            let t = normalized.isEmpty ? rawTime : normalized
+            flat.append(TraceNode(time: t, text: text))
         }
-        let carrierHolder = CarrierJSON.holder(json, key: "carrierInfos")
-        let carrier = CarrierJSON.list(carrierHolder?["carrierInfos"]).first ?? [:]
-        let rawBill = CarrierJSON.str(carrier, "waybillNumber").isEmpty
-            ? CarrierJSON.str(CarrierJSON.holder(json, key: "carriageId") ?? [:], "carriageId")
-            : CarrierJSON.str(carrier, "waybillNumber")
-        let mailNo = isWaybill(rawBill) ? rawBill.uppercased() : ""
-        let company = mailNo.isEmpty ? "" : CarrierJSON.str(carrier, "carrierName")
+        for item in rawList { appendItem(item) }
+        var seen = Set<String>()
+        var unique = flat.filter { seen.insert($0.time + "|" + $0.text).inserted }
+        let dated = unique.map(\.time).filter { $0.count >= 16 }
+        if let first = dated.first, let last = dated.last, first < last {
+            unique.reverse()
+        }
+        return unique
+    }
+
+    static func parseOrderTrack(from json: [String: Any], excludingOrderId: String = "")
+        -> (mailNo: String, company: String, pickupCode: String, station: String, eta: String, nodes: [TraceNode]) {
+        var bestNodes: [TraceNode] = []
+        let primaryHolders = CarrierJSON.allHolders(json, key: "orderMessageList")
+        for holder in primaryHolders {
+            let parsed = extractTrackNodes(from: CarrierJSON.list(holder["orderMessageList"]))
+            if parsed.count > bestNodes.count { bestNodes = parsed }
+        }
+        if bestNodes.isEmpty {
+            for fallbackKey in ["orderTrackList", "traceList", "trackList", "progressList", "waybillTraceList"] {
+                for holder in CarrierJSON.allHolders(json, key: fallbackKey) {
+                    let parsed = extractTrackNodes(from: CarrierJSON.list(holder[fallbackKey]))
+                    if parsed.count > bestNodes.count { bestNodes = parsed }
+                }
+                if !bestNodes.isEmpty { break }
+            }
+        }
+        var mailNo = ""
+        var company = ""
+        for holder in CarrierJSON.allHolders(json, key: "carrierInfos") {
+            for entry in CarrierJSON.list(holder["carrierInfos"]) {
+                let candidate = normalizeWaybill(
+                    CarrierJSON.str(entry, "waybillNumber", "waybillCode", "waybillNo", "mailNo", "carriageId"),
+                    excludingOrderId: excludingOrderId
+                )
+                if !candidate.isEmpty {
+                    mailNo = candidate
+                    company = CarrierJSON.str(entry, "carrierName", "companyName", "expressName", "carrierCompany")
+                    break
+                }
+            }
+            if !mailNo.isEmpty { break }
+        }
+        if mailNo.isEmpty {
+            for key in ["waybillNumber", "waybillCode", "waybillNo", "carriageId", "deliveryId"] {
+                for holder in CarrierJSON.allHolders(json, key: key) {
+                    let candidate = normalizeWaybill(CarrierJSON.str(holder, key), excludingOrderId: excludingOrderId)
+                    if !candidate.isEmpty {
+                        mailNo = candidate
+                        if company.isEmpty {
+                            company = CarrierJSON.str(holder, "carrierName", "companyName", "expressName", "carrierCompany")
+                        }
+                        break
+                    }
+                }
+                if !mailNo.isEmpty { break }
+            }
+        }
+        if !mailNo.isEmpty && company.isEmpty && mailNo.hasPrefix("JD") {
+            company = "京东快递"
+        }
         let spot = CarrierJSON.dict(CarrierJSON.holder(json, key: "virtualNumberInfo")?["virtualNumberInfo"])
         let pickCodeDirect = CarrierJSON.str(CarrierJSON.holder(json, key: "pickCode") ?? [:], "pickCode")
         let vnum = CarrierJSON.str(spot, "virtualNumber")
@@ -1034,7 +1203,68 @@ enum JDParcelParser {
         let station = stationDirect.isEmpty ? CarrierJSON.str(spot, "stationName") : stationDirect
         let statusFloor = CarrierJSON.dict(CarrierJSON.holder(json, key: "traceStatusFloor")?["traceStatusFloor"])
         let eta = CarrierJSON.str(statusFloor, "promiseTime")
-        return (mailNo, company, pickupCode, station, eta.count < 40 ? eta : "", nodes)
+        return (mailNo, company, pickupCode, station, eta.count < 40 ? eta : "", bestNodes)
+    }
+
+    /// 零额外请求交叉关联：若京东快递原始报文含商城订单号，或商城订单原始报文含快递单号，直接补全运单号以便自动合并。
+    static func linkExpressAndMallOrders(
+        expressPairs: [(parcel: ParcelItem, raw: [String: Any])],
+        mallPairs: [(parcel: ParcelItem, raw: [String: Any])]
+    ) -> [ParcelItem] {
+        var mallParcels = mallPairs.map(\.parcel)
+        var pendingOrderIndex: [String: Int] = [:]
+        for i in mallParcels.indices where mallParcels[i].mailNo.isEmpty {
+            if let oid = mallParcels[i].orderId, oid.hasPrefix("jd:") {
+                let numeric = String(oid.dropFirst(3))
+                if numeric.count >= 8, numeric.allSatisfy(\.isNumber) {
+                    pendingOrderIndex[numeric] = i
+                }
+            }
+        }
+        func collectTokens(_ value: Any?, into out: inout Set<String>, depth: Int = 10) {
+            guard depth > 0, let value else { return }
+            if value is Bool { return }
+            if let s = value as? String {
+                let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if (8...32).contains(trimmed.count) {
+                    let upper = trimmed.uppercased()
+                    out.insert(upper)
+                    if upper.hasPrefix("JD"), let dash = upper.firstIndex(of: "-") {
+                        out.insert(String(upper[..<dash]))
+                    }
+                }
+            } else if let n = value as? NSNumber {
+                let text = n.stringValue
+                if (8...32).contains(text.count) { out.insert(text) }
+            } else if let dict = value as? [String: Any] {
+                for child in dict.values { collectTokens(child, into: &out, depth: depth - 1) }
+            } else if let array = value as? [Any] {
+                for child in array { collectTokens(child, into: &out, depth: depth - 1) }
+            }
+        }
+        if !pendingOrderIndex.isEmpty {
+            for (exp, raw) in expressPairs where !exp.mailNo.isEmpty {
+                var tokens = Set<String>()
+                collectTokens(raw, into: &tokens)
+                for (orderNo, idx) in pendingOrderIndex where tokens.contains(orderNo) {
+                    if mallParcels[idx].mailNo.isEmpty {
+                        mallParcels[idx].mailNo = exp.mailNo
+                        if mallParcels[idx].company == "京东" { mallParcels[idx].company = exp.company }
+                    }
+                }
+            }
+        }
+        let expressMailNos = Set(expressPairs.map { $0.parcel.mailNo.uppercased() }.filter { !$0.isEmpty })
+        if !expressMailNos.isEmpty {
+            for i in mallParcels.indices where mallParcels[i].mailNo.isEmpty {
+                var tokens = Set<String>()
+                collectTokens(mallPairs[i].raw, into: &tokens)
+                if let matched = tokens.first(where: { expressMailNos.contains($0) }) {
+                    mallParcels[i].mailNo = matched
+                }
+            }
+        }
+        return mallParcels
     }
 }
 
@@ -1042,7 +1272,6 @@ enum JDParcelParser {
 /// 拼多多订单与多多驿站纯解析层（参考 MaYIHEI/patch direct.ts & shops.ts）。
 enum PDDParcelParser {
     private static let skipOrderWords = ["取消", "关闭", "退款", "售后", "待付款", "等待付款", "未支付", "待分享", "待成团", "拼团中", "待使用"]
-    private static let doneOrderWords = ["已完成", "订单完成", "交易完成", "签收", "已取", "交易成功", "待评价", "已评价", "已收货"]
 
     static func extractOrders(from json: [String: Any]) -> [[String: Any]] {
         guard let holder = CarrierJSON.holder(json, key: "orders") else { return [] }
@@ -1080,7 +1309,7 @@ enum PDDParcelParser {
         let mall = CarrierJSON.dict(item["mall"])
         let shop = CarrierJSON.str(mall, "mall_name", "mallName")
         let mailNo = CarrierJSON.str(item, "tracking_number", "trackingNumber").uppercased()
-        let signed = doneOrderWords.contains(where: { status.contains($0) })
+        let signed = JDParcelParser.isOrderCompleted(status)
         let arrived = !signed && PickupTextExtractor.isWaitingAtStation(status)
         let statusCode = signed ? "SIGNED" : (arrived ? "ARRIVED" : (status.contains("待发货") ? "WAIT_SEND" : "TRANSPORT"))
         let ordered = ShanghaiTimestamp.parseEpochOrString(CarrierJSON.str(item, "order_time", "orderTime"))
@@ -1189,7 +1418,6 @@ enum PDDParcelParser {
 /// 小米商城与华为商城纯解析层（参考 MaYIHEI/patch stores.ts）。
 enum StoreParcelParser {
     private static let skipWords = ["取消", "关闭", "退款", "售后", "待付", "待支付", "未支付", "处理中", "待处理", "已提交", "审核", "定金", "订金", "尾款", "预约", "自提", "取货"]
-    private static let doneWords = ["已完成", "订单完成", "交易完成", "签收", "已取", "交易成功", "待评价", "已评价", "已收货"]
     private static let waybillRegex = try! NSRegularExpression(pattern: #"^[A-Za-z0-9]{8,30}$"#)
     private static let hwStatusMap: [String: String] = [
         "4": "正在出库", "5": "等待发货", "501": "部分出库",
@@ -1214,7 +1442,7 @@ enum StoreParcelParser {
         let baseTitle = name.isEmpty ? "小米商城订单" : name
         let title = products.count > 1 ? "\(baseTitle) 等 \(products.count) 件" : baseTitle
         let pic = ParcelParser.imageURL(CarrierJSON.str(firstProduct, "image_url"))
-        let signed = doneWords.contains(where: { status.contains($0) })
+        let signed = JDParcelParser.isOrderCompleted(status)
         let ordered = ShanghaiTimestamp.normalize(CarrierJSON.str(item, "add_time"))
         var parcel = ParcelItem(
             mailNo: "",
@@ -1387,7 +1615,10 @@ enum ParcelMerger {
         if (existing.stationAddress ?? "").isEmpty { existing.stationAddress = incoming.stationAddress }
         if (existing.boxSpot ?? "").isEmpty { existing.boxSpot = incoming.boxSpot }
         if existing.latest.isEmpty { existing.latest = incoming.latest }
-        if existing.time.isEmpty { existing.time = incoming.time }
+        if existing.time.isEmpty || (incoming.time.count >= 16 && existing.time.count >= 16 && incoming.time > existing.time) {
+            existing.time = incoming.time
+        }
+        if existing.carrierCode == nil { existing.carrierCode = incoming.carrierCode }
         if existing.company.isEmpty || (["京东", "拼多多", "小米商城", "华为商城"].contains(existing.company) && !incoming.company.isEmpty && !["京东", "拼多多", "小米商城", "华为商城"].contains(incoming.company)) {
             existing.company = incoming.company
         }
@@ -1399,7 +1630,9 @@ enum ParcelMerger {
         if existing.officeTime.isEmpty { existing.officeTime = incoming.officeTime }
         if existing.postmanMobile.isEmpty { existing.postmanMobile = incoming.postmanMobile }
         if existing.eta.isEmpty && !wasSigned { existing.eta = incoming.eta }
-        if existing.signedDate.isEmpty && incoming.isSigned { existing.signedDate = incoming.signedDate }
+        if incoming.isSigned && (existing.signedDate.isEmpty || (incoming.signedDate.count >= 16 && existing.signedDate.count >= 16 && incoming.signedDate > existing.signedDate)) {
+            existing.signedDate = incoming.signedDate
+        }
         if existing.receiverPhone == nil { existing.receiverPhone = incoming.receiverPhone }
         if existing.sourceDesc.isEmpty { existing.sourceDesc = incoming.sourceDesc }
         if !existing.isFriend && incoming.isFriend {

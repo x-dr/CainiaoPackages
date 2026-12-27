@@ -389,13 +389,44 @@ actor FCClient {
 
 // MARK: - 京东（京东快递 + 商城订单）
 
+struct JDTrackDetail: Sendable {
+    var mailNo: String
+    var company: String
+    var pickupCode: String
+    var station: String
+    var nodes: [TraceNode]
+}
+
 actor JDClient {
     static let shared = JDClient()
     private let session = carrierSession()
     private let key = "jdCookies"
     private let allowedDomains = ["jd.com"]
-    private var traceCache = ExpiringCache<[TraceNode]>()
+    private var detailCache = ExpiringCache<JDTrackDetail>()
     private var courierCache = ExpiringCache<(name: String, phone: String)>()
+
+    private static func orderPlace() -> [String: Any] {
+        [
+            "latitude": "", "longitude": "", "sdkToken": "",
+            "realLatitude": 0, "realLongitude": 0, "realArea": "0_0_0_0",
+            "locationAccessEnabled": false, "from": "-100"
+        ]
+    }
+
+    private func orderTrackBody(orderId: String) -> [String: Any] {
+        var body = Self.orderPlace()
+        body["orderId"] = orderId
+        body["virtual3cChildOrderId"] = ""
+        body["trackExtendMap"] = [String: Any]()
+        body["packageCode"] = ""
+        body["bigTrack"] = "1"
+        body["isDegradeToZh"] = ""
+        body["showMap"] = "0"
+        body["firstPackage"] = ""
+        body["shareData"] = ""
+        body["fromPage"] = ""
+        return body
+    }
 
     static func accountIdentity() throws -> String? {
         guard let stored = try CookieJarStore.loadSession(key: "jdCookies"),
@@ -413,14 +444,14 @@ actor JDClient {
             ?? UUID().uuidString
         try CookieJarStore.saveSession(StoredCookieSession(sessionId: "jd:" + anchor, cookies: filtered), key: key)
         SessionLedger.reset("jd")
-        traceCache.clear()
+        detailCache.clear()
         courierCache.clear()
     }
 
     func logout() throws {
         try TokenStore.clear(key: key)
         SessionLedger.reset("jd")
-        traceCache.clear()
+        detailCache.clear()
         courierCache.clear()
     }
 
@@ -474,9 +505,9 @@ actor JDClient {
     }
 
     private func callOrderAPI(_ functionId: String, body: [String: Any],
-                              cookies: [StoredCookie], retry: Bool) async throws -> [String: Any]? {
+                              cookies: [StoredCookie], retry: Bool) async throws -> (json: [String: Any]?, httpStatus: Int) {
         guard let url = URL(string: "https://api.m.jd.com/api?appid=order&functionId=\(functionId)") else {
-            return nil
+            return (nil, 0)
         }
         let visitor = cookies.first(where: { $0.name == "__jda" })?.value.split(separator: ".").dropFirst().first.map(String.init) ?? "unknown"
         var mergedBody: [String: Any] = [
@@ -509,15 +540,16 @@ actor JDClient {
         req.setValue(CookieJarStore.cookieHeader(forHost: "api.m.jd.com", cookies: cookies), forHTTPHeaderField: "Cookie")
         req.httpBody = Data(StrictPercentEncoding.queryString(formPairs).utf8)
         try Task.checkCancellation()
-        let (data, _) = try await readTransport(req, session: session, retry: retry)
+        let (data, resp) = try await readTransport(req, session: session, retry: retry)
         try Task.checkCancellation()
-        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
-        return json
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        return (json, status)
     }
 
     func parcels() async throws -> [ParcelItem] {
         let (cookies, identity) = try loadActiveSession()
-        var expressItems: [ParcelItem] = []
+        var expressPairs: [(parcel: ParcelItem, raw: [String: Any])] = []
         var expressError: Error? = nil
         do {
             var seen = Set<String>()
@@ -542,7 +574,7 @@ actor JDClient {
                 for info in infos {
                     if let parcel = JDParcelParser.parseExpress(info),
                        seen.insert(parcel.mailNo.uppercased()).inserted {
-                        expressItems.append(parcel)
+                        expressPairs.append((parcel, info))
                         added += 1
                     }
                 }
@@ -555,18 +587,13 @@ actor JDClient {
         }
 
         // 同步京东商城订单（可补全商品图/商品名及非京东快递单号；若接口限流不阻塞京东快递结果）。
-        var mallOrders: [ParcelItem] = []
+        var mallPairs: [(parcel: ParcelItem, raw: [String: Any])] = []
         var mallExpired = false
-        let place: [String: Any] = [
-            "latitude": "", "longitude": "", "sdkToken": "",
-            "realLatitude": 0, "realLongitude": 0, "realArea": "0_0_0_0",
-            "locationAccessEnabled": false, "from": "-100"
-        ]
         var seenOrders = Set<String>()
         for page in 1...3 {
             try Task.checkCancellation()
             if page > 1 { try await Task.sleep(nanoseconds: 500_000_000) }
-            var reqBody = place
+            var reqBody = Self.orderPlace()
             reqBody["fromType"] = "3"
             reqBody["page"] = String(page)
             reqBody["pagesize"] = "10"
@@ -576,22 +603,22 @@ actor JDClient {
             reqBody["isDegradeToZh"] = ""
             reqBody["feedsFrequencyControl"] = ""
             reqBody["paramMap"] = [String: Any]()
-            guard let json = try? await callOrderAPI("newUserAllOrderList", body: reqBody, cookies: cookies, retry: false) else {
+            guard let resp = try? await callOrderAPI("newUserAllOrderList", body: reqBody, cookies: cookies, retry: false) else {
                 break
             }
-            let code = CarrierJSON.str(json, "code")
-            if CarrierSessionStatus.jdExpired(httpStatus: 200, code: code, authenticated: true) {
+            let code = resp.json.map { CarrierJSON.str($0, "code") } ?? ""
+            if CarrierSessionStatus.jdExpired(httpStatus: resp.httpStatus, code: code, authenticated: true) {
                 mallExpired = true
                 break
             }
-            guard code == "0" else { break }
+            guard let json = resp.json, code == "0" else { break }
             let list = CarrierJSON.list(CarrierJSON.holder(json, key: "orderList")?["orderList"])
             var added = 0
             for raw in list {
                 if let order = JDParcelParser.parseOrder(raw) {
                     let key = order.orderId ?? order.mailNo
                     if !key.isEmpty, seenOrders.insert(key).inserted {
-                        mallOrders.append(order)
+                        mallPairs.append((order, raw))
                         added += 1
                     }
                 }
@@ -599,38 +626,86 @@ actor JDClient {
             if list.isEmpty || added == 0 { break }
         }
 
-        // 活跃京东商城订单若缺少运单号，最多补查 5 单物流（避免触发风控）。
+        var expressItems = expressPairs.map(\.parcel)
+        var mallOrders = JDParcelParser.linkExpressAndMallOrders(expressPairs: expressPairs, mallPairs: mallPairs)
+
+        // 优先为活跃订单、其次为近期已完成的实物订单补查物流（总计最多 5 单，单笔无物流不中断其余订单）。
+        let activeCandidates = mallOrders.indices.filter {
+            !mallOrders[$0].isSigned && mallOrders[$0].mailNo.isEmpty && !JDParcelParser.isLikelyVirtualOrder(mallOrders[$0])
+        }
+        let completedCandidates = mallOrders.indices.filter {
+            mallOrders[$0].isSigned && mallOrders[$0].mailNo.isEmpty && !JDParcelParser.isLikelyVirtualOrder(mallOrders[$0])
+        }
+        let enrichCandidates = Array((activeCandidates + completedCandidates).prefix(5))
         var enriched = 0
-        for i in mallOrders.indices {
-            guard enriched < 5 else { break }
-            let item = mallOrders[i]
-            guard !item.isSigned, item.mailNo.isEmpty,
-                  let oid = item.orderId, oid.hasPrefix("jd:") else { continue }
+        var consecutiveFailures = 0
+        for i in enrichCandidates {
+            guard let oid = mallOrders[i].orderId, oid.hasPrefix("jd:") else { continue }
             let numeric = String(oid.dropFirst(3))
-            guard numeric.allSatisfy(\.isNumber) else { continue }
+            guard !numeric.isEmpty, numeric.allSatisfy(\.isNumber) else { continue }
             try Task.checkCancellation()
             if enriched > 0 { try await Task.sleep(nanoseconds: 500_000_000) }
             enriched += 1
-            let trackBody: [String: Any] = [
-                "orderId": numeric, "virtual3cChildOrderId": "", "trackExtendMap": [String: Any](),
-                "packageCode": "", "bigTrack": "1", "isDegradeToZh": "",
-                "showMap": "0", "firstPackage": "", "shareData": "", "fromPage": ""
-            ]
-            guard let json = try? await callOrderAPI("orderTrackBusiness", body: trackBody, cookies: cookies, retry: false),
-                  CarrierJSON.str(json, "code") == "0" else { break }
-            let info = JDParcelParser.parseOrderTrack(from: json)
+            guard let resp = try? await callOrderAPI("orderTrackBusiness", body: orderTrackBody(orderId: numeric), cookies: cookies, retry: false) else {
+                consecutiveFailures += 1
+                if consecutiveFailures >= 2 { break }
+                continue
+            }
+            let code = resp.json.map { CarrierJSON.str($0, "code") } ?? ""
+            if CarrierSessionStatus.jdExpired(httpStatus: resp.httpStatus, code: code, authenticated: true) {
+                mallExpired = true
+                break
+            }
+            guard let json = resp.json, code == "0" else {
+                consecutiveFailures += 1
+                if consecutiveFailures >= 2 { break }
+                continue
+            }
+            consecutiveFailures = 0
+            let info = JDParcelParser.parseOrderTrack(from: json, excludingOrderId: numeric)
             if !info.mailNo.isEmpty { mallOrders[i].mailNo = info.mailNo }
             if !info.company.isEmpty { mallOrders[i].company = info.company }
-            if !info.pickupCode.isEmpty {
-                mallOrders[i].pickupCode = info.pickupCode
-                mallOrders[i].status = "待取件"
-                mallOrders[i].statusCode = "ARRIVED"
-            }
             if !info.station.isEmpty { mallOrders[i].station = info.station }
-            if !info.eta.isEmpty { mallOrders[i].eta = info.eta }
+            if !mallOrders[i].isSigned {
+                if !info.pickupCode.isEmpty {
+                    mallOrders[i].pickupCode = info.pickupCode
+                    mallOrders[i].status = "待取件"
+                    mallOrders[i].statusCode = "ARRIVED"
+                }
+                if !info.eta.isEmpty { mallOrders[i].eta = info.eta }
+            }
             if let first = info.nodes.first {
                 mallOrders[i].latest = first.text
-                if !first.time.isEmpty { mallOrders[i].time = first.time }
+                if !first.time.isEmpty {
+                    if mallOrders[i].time.isEmpty || (first.time.count >= 16 && first.time > mallOrders[i].time) {
+                        mallOrders[i].time = first.time
+                    }
+                    if mallOrders[i].isSigned && (mallOrders[i].signedDate.isEmpty || (first.time.count >= 16 && first.time > mallOrders[i].signedDate)) {
+                        mallOrders[i].signedDate = first.time
+                    }
+                }
+            }
+        }
+
+        // 未签收的京东快递件若缺少最新一条轨迹，最多补查 5 单以便列表展示最新动态。
+        var expressEnriched = 0
+        for i in expressItems.indices {
+            guard expressEnriched < 5 else { break }
+            guard !expressItems[i].isSigned, expressItems[i].latest.isEmpty,
+                  expressItems[i].mailNo.uppercased().hasPrefix("JD") else { continue }
+            try Task.checkCancellation()
+            if expressEnriched > 0 { try await Task.sleep(nanoseconds: 300_000_000) }
+            expressEnriched += 1
+            let payload: [String: Any] = [
+                "entrance": "JDAPP", "client": "2", "apiVersion": "1.0.0",
+                "source": 4, "productType": 10, "waybillCode": expressItems[i].mailNo.uppercased(),
+                "phoneLast4": "", "pin": ""
+            ]
+            if let json = try? await callLOP("/order/queryExpressTraceGroupPublicNew",
+                                             body: payload, cookies: cookies, identity: identity, retry: false),
+               let first = JDParcelParser.parseExpressNodes(from: json).first {
+                expressItems[i].latest = first.text
+                if !first.time.isEmpty { expressItems[i].time = first.time }
             }
         }
 
@@ -646,38 +721,91 @@ actor JDClient {
         return ParcelMerger.merge(cainiao: mallOrders, carriers: expressItems)
     }
 
-    func trace(mailNo: String, orderId: String?, force: Bool = false) async throws -> [TraceNode] {
+    func detail(mailNo: String, orderId: String?, force: Bool = false) async throws -> JDTrackDetail {
         let (cookies, identity) = try loadActiveSession()
-        let keyPart = mailNo.isEmpty ? (orderId ?? "") : mailNo.uppercased()
+        let normalizedMail = JDParcelParser.normalizeWaybill(mailNo)
+        let effectiveMail = normalizedMail.isEmpty
+            ? mailNo.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            : normalizedMail
+        let keyPart = effectiveMail.isEmpty ? (orderId ?? "") : effectiveMail
         let cacheKey = identity + ":" + keyPart
-        if !force, let cached = traceCache.value(for: cacheKey) { return cached }
+        if !force, let cached = detailCache.value(for: cacheKey) { return cached }
+
+        var resolvedMail = effectiveMail
+        var company = ""
+        var pickupCode = ""
+        var station = ""
         var nodes: [TraceNode] = []
-        if mailNo.uppercased().hasPrefix("JD") {
+        var lopError: Error? = nil
+        var queriedLOPWaybill = ""
+
+        let numericOrderId: String = {
+            guard let oid = orderId, oid.hasPrefix("jd:") else { return "" }
+            let raw = String(oid.dropFirst(3))
+            return (!raw.isEmpty && raw.allSatisfy(\.isNumber)) ? raw : ""
+        }()
+
+        if resolvedMail.hasPrefix("JD") {
+            queriedLOPWaybill = resolvedMail
             let payload: [String: Any] = [
                 "entrance": "JDAPP", "client": "2", "apiVersion": "1.0.0",
-                "source": 4, "productType": 10, "waybillCode": mailNo.uppercased(),
+                "source": 4, "productType": 10, "waybillCode": resolvedMail,
                 "phoneLast4": "", "pin": ""
             ]
-            let json = try await callLOP("/order/queryExpressTraceGroupPublicNew",
-                                         body: payload, cookies: cookies, identity: identity, retry: true)
-            nodes = JDParcelParser.parseExpressNodes(from: json)
-        }
-        if nodes.isEmpty, let oid = orderId, oid.hasPrefix("jd:") {
-            let numeric = String(oid.dropFirst(3))
-            if numeric.allSatisfy(\.isNumber) {
-                let trackBody: [String: Any] = [
-                    "orderId": numeric, "virtual3cChildOrderId": "", "trackExtendMap": [String: Any](),
-                    "packageCode": "", "bigTrack": "1", "isDegradeToZh": "",
-                    "showMap": "0", "firstPackage": "", "shareData": "", "fromPage": ""
-                ]
-                if let json = try await callOrderAPI("orderTrackBusiness", body: trackBody, cookies: cookies, retry: false),
-                   CarrierJSON.str(json, "code") == "0" {
-                    nodes = JDParcelParser.parseOrderTrack(from: json).nodes
-                }
+            do {
+                let json = try await callLOP("/order/queryExpressTraceGroupPublicNew",
+                                             body: payload, cookies: cookies, identity: identity, retry: true)
+                nodes = JDParcelParser.parseExpressNodes(from: json)
+            } catch {
+                try RequestCancellation.rethrowIfCancelled(error)
+                if case CarrierError.sessionExpired(_) = error { throw error }
+                if numericOrderId.isEmpty { throw error }
+                lopError = error
             }
         }
-        if !nodes.isEmpty { traceCache.insert(nodes, for: cacheKey) }
-        return nodes
+
+        if nodes.isEmpty && !numericOrderId.isEmpty {
+            let resp = try await callOrderAPI("orderTrackBusiness", body: orderTrackBody(orderId: numericOrderId), cookies: cookies, retry: false)
+            let code = resp.json.map { CarrierJSON.str($0, "code") } ?? ""
+            if CarrierSessionStatus.jdExpired(httpStatus: resp.httpStatus, code: code, authenticated: true) {
+                if (try? Self.accountIdentity()) == identity {
+                    SessionLedger.record("jd", identity: identity, state: .expired)
+                }
+                throw CarrierError.sessionExpired("京东")
+            }
+            if let json = resp.json, code == "0" {
+                let info = JDParcelParser.parseOrderTrack(from: json, excludingOrderId: numericOrderId)
+                if resolvedMail.isEmpty && !info.mailNo.isEmpty { resolvedMail = info.mailNo }
+                if !info.company.isEmpty { company = info.company }
+                if !info.pickupCode.isEmpty { pickupCode = info.pickupCode }
+                if !info.station.isEmpty { station = info.station }
+                nodes = info.nodes
+                if nodes.isEmpty && resolvedMail.hasPrefix("JD") && resolvedMail != queriedLOPWaybill {
+                    let payload: [String: Any] = [
+                        "entrance": "JDAPP", "client": "2", "apiVersion": "1.0.0",
+                        "source": 4, "productType": 10, "waybillCode": resolvedMail,
+                        "phoneLast4": "", "pin": ""
+                    ]
+                    if let lopJson = try? await callLOP("/order/queryExpressTraceGroupPublicNew",
+                                                        body: payload, cookies: cookies, identity: identity, retry: true) {
+                        nodes = JDParcelParser.parseExpressNodes(from: lopJson)
+                    }
+                }
+            } else {
+                let msg = resp.json.map { CarrierJSON.str($0, "msg", "message", "echo", "errorMessage") } ?? ""
+                let detailText = !msg.isEmpty ? msg : (!code.isEmpty ? "code \(code)" : "HTTP \(resp.httpStatus)")
+                throw CarrierError.api("京东物流查询失败（\(detailText)）")
+            }
+        }
+
+        if nodes.isEmpty, let lopError { throw lopError }
+        let result = JDTrackDetail(mailNo: resolvedMail, company: company, pickupCode: pickupCode, station: station, nodes: nodes)
+        if !result.nodes.isEmpty || !result.mailNo.isEmpty { detailCache.insert(result, for: cacheKey) }
+        return result
+    }
+
+    func trace(mailNo: String, orderId: String?, force: Bool = false) async throws -> [TraceNode] {
+        try await detail(mailNo: mailNo, orderId: orderId, force: force).nodes
     }
 
     func courierDetail(mailNo: String) async -> (name: String, phone: String)? {

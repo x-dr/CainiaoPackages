@@ -252,10 +252,14 @@ struct ParcelCopyButton: View {
 
 struct ParcelCopyMenu: View {
     let parcel: ParcelItem
+    var overrideMailNo: String = ""
     var overridePickupCode: String = ""
     var overrideStation: String = ""
     var overrideStationAddress: String = ""
 
+    private var effectiveMailNo: String {
+        parcel.mailNo.isEmpty ? overrideMailNo : parcel.mailNo
+    }
     private var effectivePickupCode: String {
         parcel.pickupCode.isEmpty ? overridePickupCode : parcel.pickupCode
     }
@@ -271,7 +275,7 @@ struct ParcelCopyMenu: View {
     }
 
     var body: some View {
-        ParcelCopyButton(title: "复制运单号", value: parcel.mailNo)
+        ParcelCopyButton(title: "复制运单号", value: effectiveMailNo)
         if !parcel.isSigned {
             ParcelCopyButton(title: "复制取件码", value: effectivePickupCode)
         }
@@ -294,7 +298,7 @@ struct ParcelCopyMenu: View {
 
     private var summary: String {
         var fields: [(String, String)] = [
-            ("运单号", parcel.mailNo), ("订单号", orderNumber), ("快递公司", parcel.company), ("状态", parcel.statusText),
+            ("运单号", effectiveMailNo), ("订单号", orderNumber), ("快递公司", parcel.company), ("状态", parcel.statusText),
             ("商品", parcel.title), ("店铺", parcel.shopName ?? ""), ("寄件方", parcel.senderName ?? ""), ("来源", parcel.sourceDesc),
             ("收件人", parcel.receiver), ("收件号码", parcel.receiverPhone ?? ""),
             ("绑定备注", parcel.bindingRemark ?? ""), ("线路", parcel.route),
